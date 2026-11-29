@@ -932,3 +932,16 @@ serve 已在 tmux jfd（端口 8899）重启吃新代码；旧包备份到 /tmp/
 - ①亮 → 根因在 HLS 包装层（styp/sidx/分段/m3u8）→ dvpack segmenter 改 Apple parity。
 - ①不亮+②亮 → styp/sidx。②不亮+④亮 → in-band 参数集。全不亮 → 分段层（Apple 式多 moof：其 seg0 = emsg+moof(4 trun)+mdat 多段结构）或码流层（dovi_tool -m 5 重写 RPU）。
 - 音频仍未打包（video-only）；Jellyfin 走 stream.mkv?static=true 免鉴权直链。
+
+---
+
+## 后续状态（2026-11-30 补注）
+
+本节之后的进展**不在本分册**，都在仓库根的 `HANDOFF.md`（v1→v28）里。
+
+上文「F. 判定树」那一轮实验已经收口，不在待办：`dvpack/dplus.py` 里
+`_clear_bit` / `video_full_range_flag` 的注释写着「2026-10-02 由置位改
+清位……两个点亮版 init/分片实测 tier=0、non_packed=0」「用户实测」；
+`~/exp*/single_fmp4` 这些试验产物也已在后续轮次里删掉（见根 HANDOFF
+的「已删无效文件」一条）。要追那之后的结论，从根 `HANDOFF.md` 搜
+`dovi_tool` / `video_full_range_flag`。
