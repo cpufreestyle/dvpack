@@ -4659,3 +4659,55 @@ E02 的包**已经完整且可播**，DV 信令全对；此前「打不开 / 只
 墙卡若要统一 2:3 方图就再带 `&w=600&h=900`（Jellyfin 裁好），焦点全屏背景图带
 `&w=1920&h=1080`。src 可直接插值（serve 会补回被 & 切走的 api_key），也可百分号
 编码，两种都放行。无 Primary tag 仍回落 `/jf/poster`（逻辑不变）。
+
+# HANDOFF 接续（2026-11-29 深夜）—「还是没英文字幕」排查：英文已补入缓存，待 purge 重打
+
+## 结论先行
+用户看的片子是 **`9f9b3fe7…` = The Beast in Me S01E06**（Netflix 英剧，marker 里有
+`name`）。它的 `sub_en.vtt` 只有 **113B / 2 条**，内容是 v48 留下的 **TEST 测试字幕**
+（"TEST English line one/two"）——HANDOFF v48 段写「验证用的测试字幕已删除」，实际
+删的是缓存，产物目录里的没删。**完整英文字幕从未补上过。**
+
+⚠️ 本轮中途一度误判它是「国产剧」（被 `sub_zh.vtt` 的中文台词带偏），据此改了
+「中文视频跳过在线腿」的闸——那个修复本身是对的（见下），但对这部片不是必要条件。
+
+## 在线腿为什么一直不触发（三处，均已处理）
+1. **触发条件按语言名判定**（`/jf/pack`）：Jellyfin 重导入留 1 条 48B 残轨，
+   `"en" in texts` 为真 → 永不触发。改为 cue 条数 `< _MIN_SUB_CUES(3)` 视为缺。`b0dc456`
+2. **中文闸**：片名含 CJK 整体跳过在线腿。改为「含 CJK **且** 目标语言只有 zh」才跳。`b0dc456`
+3. **续播路径不经过 `/jf/pack`**：App 书签续播直接拉 `video*.m4s`，日志里没有任何
+   `/jf/pack` 请求。且 `_maybe_renew_pack` 对**已是全片**的包（`seconds == 0`）
+   在字幕逻辑之前就 return，1317 行那处触发判定**也还是旧的语言名口径——未改**。
+   → **全片包靠重播触发不了在线腿，这是遗留缺口**（见文末待办）。
+
+## subfetch 的偏移缺陷（真 bug，已修）
+残轨当参照拟合偏移：2 条 TEST 参照（时间是人写的 12.0s/20.5s）推出 **−30s**，
+把成品字幕整体推成 `00:00:00.001 --> 00:00:00.002`（负时间戳钳到 0）。
+`文本重叠 0.0%` 明摆着不可信，它只打印警告不阻止。
+- 修法：参照 cue 数 `< MIN_REF_CUES_FOR_OFFSET(20)` 不做偏移，成品字幕保持原时间轴。
+- `tools/subfetch.py` 在 gitignore 里不入库，改动只在本机；**NUC9 部署包里的
+  subfetch.py 是旧版**，下次重打包要带上。
+
+## 实际怎么补上的（手动驱动，没走 serve）
+```
+python tools/subfetch.py --item 9f9b3fe7… --name "The.Beast.in.Me.S01E06.The.Beast.and.Me" \
+  --jf-dir _out/dv_p7_fix/_jf/9f9b3fe7… --langs en --source auto
+```
+OpenSubtitles 命中 `…1080p.WEB.h264-ETHEL`，**525 条英文 cue**。
+- **时间轴交叉验证**：en 首条 `00:00:18.143 --> 00:00:19.519`，zh 首条
+  `00:00:18.184 --> 00:00:19.519`——结束时间完全相同，同一版本片源，零偏移正确。
+- 落缓存：`subsource.save_cached_texts(_subs/137ce255…/, {"en": …}, ONLINE)`。
+- **`upgrade_master_subtitles` 对已在播的包无效**：master 已有字幕轨就返回 `[]`
+  （有意的保护，只加轨不换轨）→ 产物里仍是 113B 旧字幕。
+
+## 当前状态与待办
+- ✅ 缓存里 en = 525 条；模拟判定 `level: jellyfin+cache`，en 取缓存覆盖残轨
+  （525 > 2，「条数多者胜」生效）。全量 987 passed / 22 skipped。
+- ⏳ **待用户确认时机后 purge**（`/jf/purge?id=9f9b3fe7…`，会中断正在播的片）：
+  purge 只删 `_jf/<id>` 不碰 `_subs/`，重打包即带上英文。
+  用户未应答「现在 purge / 看完再 purge」，**未执行**。
+- 遗留缺口：全片包的续播路径触发不了在线腿（见上 3）。要么在 `_maybe_renew_pack`
+  的 `seconds == 0` 早退之前加一次字幕体检，要么提供 `/jf/subs/refresh` 之类的显式入口。
+- `_MIN_SUB_CUES` 的 4 场景断言只做了内联验证，**没有落成单测**。
+- token 提醒：日志里 20:52 那个 App api_key 已 401（新登录踢旧 token 的老现象）。
+  marker 里的 `name` 是拿片名的可靠来源，别再指望 `/Items` 反查。
