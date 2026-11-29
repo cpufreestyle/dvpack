@@ -198,11 +198,11 @@ def pack_site(tmp_path: Path, monkeypatch):
     # 路由用例只验 302/400 与 calls 记账，spawn 一律 no-op。
     monkeypatch.setattr(
         serve_module.HlsRequestHandler, "_spawn_full_pack",
-        lambda self, src, item_id, maps: None,
+        lambda self, src, item_id, maps, name="": None,
     )
     monkeypatch.setattr(
         serve_module.HlsRequestHandler, "_spawn_online_subs",
-        lambda self, src, item_id, out_dir: None,
+        lambda self, src, item_id, out_dir, name="": None,
     )
     httpd = serve(root, 0)
     httpd.daemon_threads = True

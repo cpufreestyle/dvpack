@@ -258,7 +258,13 @@ def fetch_subtitle_texts(
                 payload = _curl_bytes(url)
             except (JfPackError, OSError):
                 continue  # 换下一个端点候选（新格式失败可能是老服务器）
-            texts[language] = _decode_subtitle(payload, sub.codec)
+            text = _decode_subtitle(payload, sub.codec)
+            if not text.strip():
+                # **空内容不算取到**：否则该语言被标记成「已取」，后面同语言的字幕轨
+                # 全被跳过 → .vtt 里这条语言几乎是空的（实测英文字幕只剩 48 字节 1 条，
+                # 症状就是「没英文字幕了」）。继续换下一条同语言轨。
+                continue
+            texts[language] = text
             break
     return texts
 

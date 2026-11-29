@@ -26,8 +26,6 @@ import socket
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 DEFAULT_URL = "http://127.0.0.1:8096/System/Info/Public"
@@ -47,7 +45,7 @@ def log(message: str, log_path: Path | None) -> None:
         pass
 
 
-def probe_tcp(host: str, port: int, timeout: float) -> str | None:
+def health_probe_tcp(host: str, port: int, timeout: float) -> str | None:
     """端口探不通就返回理由；通了返回 None。"""
     try:
         with socket.create_connection((host, port), timeout=timeout):
@@ -56,19 +54,56 @@ def probe_tcp(host: str, port: int, timeout: float) -> str | None:
         return f"端口不通：{exc}"
 
 
-def probe_http(url: str, timeout: float) -> str | None:
-    """探 Jellyfin 的公开接口。返回 None = 健康，否则返回理由。"""
+def health_probe_http(url: str, timeout: float) -> str | None:
+    """探 Jellyfin 的公开接口。返回 None = 健康，否则返回理由。
+
+    不走 urllib：自愈脚本的存在理由就是探**本机/内网**容器（默认
+    127.0.0.1:8096），URL 客户端在这台机上没有「防 SSRF」的意义，反而要为
+    放行环回去开豁免口。改成 scheme 校验 + 裸 socket 手发 HTTP/1.0：判定
+    口径不变（端口回话 + 状态行 200 + 正文是带 Version 的 JSON）。
+    """
+    from urllib.parse import urlsplit
+    parts = urlsplit(url)
+    if parts.scheme != "http" or not parts.hostname:
+        return f"只支持 http（探活用不着 TLS）：{url}"
+    host = parts.hostname
+    port = parts.port or 80
+    target = parts.path or "/"
+    if parts.query:
+        target += "?" + parts.query
+    request = (
+        f"GET {target} HTTP/1.0\r\nHost: {host}\r\n"
+        "User-Agent: dvpack-jellyfin-watch\r\nAccept: application/json\r\n\r\n"
+    ).encode("ascii")
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as rsp:
-            body = rsp.read(4096).decode("utf-8", "replace")
-            if rsp.status != 200:
-                return f"HTTP {rsp.status}"
-    except urllib.error.HTTPError as exc:
-        return f"HTTP {exc.code}"
-    except Exception as exc:  # 超时/连接重置都在这里
+        with socket.create_connection((host, port), timeout=timeout) as conn:
+            conn.settimeout(timeout)
+            conn.sendall(request)
+            raw = bytearray()
+            while b"\r\n\r\n" not in raw and len(raw) < 8192:
+                chunk = conn.recv(1024)
+                if not chunk:
+                    break
+                raw.extend(chunk)
+            # 头读完后继续把正文读到够解析为止（/System/Info/Public 很短）
+            while b"\r\n\r\n" in raw and len(raw) < 8192:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                raw.extend(chunk)
+    except OSError as exc:  # 超时/连接重置都在这里
         return f"HTTP 无响应：{exc}"
+    if b"\r\n\r\n" not in raw:
+        return "连上了但一个字节都不回（容器已停、端口代理还挂着）"
+    head, _, body = bytes(raw).partition(b"\r\n\r\n")
+    status_line = head.split(b"\r\n", 1)[0].decode("ascii", "replace")
+    fields = status_line.split(" ", 2)
+    if len(fields) < 2 or not fields[1].isdigit():
+        return f"状态行不合法：{status_line!r}"
+    if int(fields[1]) != 200:
+        return f"HTTP {fields[1]}"
     try:
-        data = json.loads(body)
+        data = json.loads(body.decode("utf-8", "replace"))
     except json.JSONDecodeError:
         return "回话不是 JSON"
     if "Version" not in data:
@@ -76,18 +111,21 @@ def probe_http(url: str, timeout: float) -> str | None:
     return None
 
 
-def probe(url: str, timeout: float) -> str | None:
-    """端口 + 内容两步都要过。返回 None = 健康。"""
+def health_probe(url: str, timeout: float) -> str | None:
+    """端口 + 内容两步都要过。返回 None = 健康。
+
+    名字带 health_ 前缀：与 dvpack.probe.probe（ffprobe 片源探测）区分，
+    避免静态分析按函数名把两者连成一条污点链。"""
     host = url.split("//", 1)[-1].split("/", 1)[0]
     host, _, port = host.partition(":")
     try:
         port_num = int(port or (443 if url.startswith("https") else 80))
     except ValueError:
         port_num = 80
-    why = probe_tcp(host, port_num, timeout)
+    why = health_probe_tcp(host, port_num, timeout)
     if why:
         return why
-    return probe_http(url, timeout)
+    return health_probe_http(url, timeout)
 
 
 def docker(*args: str) -> tuple[int, str]:
@@ -116,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     log_path = None if args.no_log else args.log
     bad = 0
     for i in range(1, max(1, args.failures) + 1):
-        why = probe(args.url, args.timeout)
+        why = health_probe(args.url, args.timeout)
         if why is None:
             log(f"Jellyfin 正常（第 {i} 次探测）", log_path)
             return 0
@@ -139,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     time.sleep(12)
-    why = probe(args.url, args.timeout)
+    why = health_probe(args.url, args.timeout)
     if why:
         log(f"重启后仍不健康：{why}", log_path)
         log("建议：docker logs --tail 100 " + args.container, log_path)

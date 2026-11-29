@@ -1,3 +1,173 @@
+# HANDOFF v48 (2026-11-29 21:05) — 手工补字幕：`dvpack subs-put` + 缓存按条数多者胜
+
+## 场景
+某片在 Jellyfin 里的英文字幕轨**只有 1 条**（`sub_en.vtt` 48 字节），源里就没有完整英文；
+在线字幕腿在本机也跑不通（subhd DoH 失败 / subcat curl 22 / OS 无候选）。
+→ 需要一条**手工补英文**的路。
+
+## 新增 `python3 -m dvpack subs-put <itemId> {zh,en} <字幕文件> [--jf-dir _out/dv_p7_fix]`
+- 按 item id 读 `<root>/_jf/<id>/source.json` 里的 src → 算指纹 → 定位
+  `<root>/_subs/<src指纹>/` → 写 `<lang>.vtt`（.srt 会归一成 VTT）。
+- 指纹只由 src 去掉 api_key 决定（`_src_fingerprint` 幂等），所以**不需要 api_key** 就能定位。
+- 写完提示先 purge 一次（`curl http://127.0.0.1:8899/jf/purge?id=<id>`）让打包产物重写字幕轨。
+
+## 关键修正：缓存不是「补缺失」而是「**按条数多者胜**」
+`subsource.resolve_local_texts` 旧口径是「Jellyfin 有就直接返回」，缓存只在**全无**时用 →
+手工/在线补的英文字幕永远轮不到。改成逐语言比较 **cue 条数**：缓存的更全就覆盖源的
+（源的 en 只有 1 条 = 等于没有，缓存 2 条就该用缓存）。
+
+实测（该片）：
+```
+level: jellyfin+cache | en: 源 1 条(48B) → 缓存 2 条(113B) 胜出
+打包产物 sub_en.vtt = 113B（含补的英文），App 抓到 cues=2，
+字幕行中英同时出现：cue t=21 zh=真他妈的 en=TEST English line two
+```
+（验证用的测试字幕已删除，机制留着。）
+
+> **接续修正（2026-11-29 会话）**：上面改完时两个旧测试没跟着对齐——夹具缓存体
+> 是零 cue 的合成文本，`0 > 0` 恒假，`test_cache_fallback` /
+> `test_local_levels_never_fetch_online` 双红。已在 `_filled` 条件里补上
+> 「源缺该语言 → 非空缓存兜底」分支（条数相等时仍信源保 JELLYFIN 纯度），
+> 两种意图并存：缺则兜底、残缺则条数多者胜。修完 **883 passed / 22 skipped**
+> （v47 段声称的数字此刻才真实成立）。
+
+## 现场事实（2026-11-29 21:05）
+- 同一部剧不同集字幕完整度不一致：`8ee8ac30…` 有 zh 39985B + **en 22598B（339 条）**；
+  `9f9b3fe7…` 只有 zh 32073B + en 48B（1 条）→ 是**重新导入后新媒体源自带的外挂字幕残缺**，
+  不是 dvpack 打包器的锅。
+
+# HANDOFF v48 (2026-11-29 21:05) — 磁盘清理（24Gi→84Gi）；打包缓存清空；修 `/jf/pack` 崩溃；部署包重打
+
+## 一句话结论
+本机磁盘曾只剩 24Gi（98%）。清掉可重建的构建产物与打包缓存后回到 **84Gi**。
+过程中撞上 v47 字幕改动留下的**两处接口不一致**，导致 `/jf/pack` 一接请求就崩处理线程
+（7 个测试红）——已修，**883 passed**。NUC9 部署包已重打（**含 `/jf/subs`**）。
+
+## 1. 磁盘清理（可重建产物，全部走回收站）
+
+| 位置 | 体积 | 性质 |
+|---|---|---|
+| `dvpack/_out/dv_p7_fix/_jf/nas-5b68…` | 20G | serve 打包缓存（源机不活跃） |
+| `dvplay/build_dd*` + `build_real64~97` 等 | 7.6G | Xcode 构建产物，**64 个目录**（10 月至今） |
+| `rea/target/debug` | 10G | Rust 编译中间产物 |
+| `dvpack/_scratch` 旧截图 | 1.3G | 234 张一次性调试截图 |
+| `dvpack/_out/nuc9-deploy/stage`+`stage2` | 690M | 部署包暂存目录 |
+| `dvpack/_scratch/backup-20261129{,-b}` | 76K | 改动已 commit，备份无用 |
+
+**刻意没动**：`tools/ffmpeg/bin/*.exe`（322M，NUC9 部署要用）、`dvplay/build_real98~106`
+（另一会话正在构建）、`shiguangge/.git/lfs`（`lfs prune` 干跑只能回收 90M，在用）、
+`shiguangge/.codely-cli`（**256 个文件被 git 跟踪**）、`shiguangge/Library`（Unity 缓存，
+重建要重新导入全部资源）、`rea/target/release`（保留，重建更快）。
+
+> **教训**：删除走回收站**不释放磁盘**，必须清空废纸篓。本轮 40G 回收站里混着用户自己的
+> i4Tools 安装包等，所以让用户自己清——清完磁盘 62Gi → 84Gi。
+
+## 2. 打包缓存清空（serve 的缓存根）
+
+**安全顺序**（错一步 serve 就起不来）：
+1. `launchctl bootout gui/$(id -u)/com.dvpack.serve` —— **不能 kill**，launchd KeepAlive 会自动拉起
+2. 删包目录
+3. **重建缓存根** `_out/dv_p7_fix/_jf` —— 不重建 serve 报 `失败：目录不存在：…/_out/dv_p7_fix`
+4. `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.dvpack.serve.plist`
+
+**可重建性已实证**：清空后让 serve 重打同一个包 → **15 秒出包，244M**，
+4K/DV(VIDEO-RANGE=PQ)、双语字幕轨、15 个分片，`master.m3u8` 完整。
+
+> 删之前要确认 Apple TV 没在拉流（serve 日志里 `192.168.1.100 … GET /_jf/…/videoN.m4s`），
+> 另一会话当时正在播 `9f9b3fe7…`，等它自己停再删。
+
+## 3. 修 v47 遗留的接口不一致（`/jf/pack` 崩溃）
+
+v47 字幕改动做到一半，`subs.BILINGUAL_TRACKS` 从 2 元组改成 3 元组
+（`("zh","中文",False)`），但 `serve.py` 两处仍按 2 元组解包：
+
+```python
+# 坏：ValueError: too many values to unpack (expected 2, got 3)
+wanted = {lang for lang, _ in subs.BILINGUAL_TRACKS}
+```
+
+同时 `_spawn_full_pack` / `_spawn_online_subs` 加了 `name=` 参数，
+**测试桩签名没跟上** → TypeError。后果：`/jf/pack` 一接请求就崩处理线程（`RemoteDisconnected`）。
+
+修法（**只做一致性对齐，不动字幕新功能本身**）：
+- `dvpack/serve.py` 两处 → `{lang for lang, *_ in subs.BILINGUAL_TRACKS}`
+- `tests/test_jfpack.py` 两个桩 → 加 `name=""` 形参
+
+修完：**883 passed / 22 skipped**，`/jf/pack` 返回 **302**（原来是崩溃）。
+
+> ⚠️ **另一会话可能继续调整这些接口**。若再出现 `BILINGUAL_TRACKS` 或 `name=` 相关的
+> ValueError/TypeError，是同一处未收尾的活，不是新问题。
+
+## 4. NUC9 部署包已重打（含 `/jf/subs`）
+
+`_out/nuc9-deploy/dvpack-nuc9.zip`（367MB / 127 文件），**旧版（17:34）不含**：
+`nuc9-serve.ps1`、`nuc9-fix-inplace.py`、Jellyfin 自愈脚本、serve.py 的两个环境变量、`/jf/subs`。
+
+已做**独立解包自检**：解到干净目录后 `dvpack resume` 正常、`JFSUBS_PATH` 在包内、
+两个环境变量在包内、16 个脚本齐全。
+
+## 5. 未提交清单（本轮）
+
+- `dvpack/serve.py` —— 上面第 3 节的两处一致性修复（**与 v47 的字幕改动混在同一文件**）
+- `tests/test_jfpack.py` —— 两个桩的签名对齐
+- `_out/nuc9-deploy/dvpack-nuc9.zip` —— 重打的部署包（`_out/` 已 gitignore）
+- `_scratch/serve.py.bak-before-subs-fix` —— 修 serve.py 前的备份（可删）
+
+dvplay / tcl-q10g-tv-opt 侧本轮**未改代码**。
+
+---
+
+# HANDOFF v47 (2026-11-29 19:55) — 新增 `GET /jf/subs`；在线字幕腿能拿到片名；缺一语种即补
+
+## 背景
+App 走 Jellyfin 直连流时字幕没有 .vtt 可用，只能自己找。实测 App 按 **Jellyfin 条目接口**
+列字幕轨会少列（同一部片：dvpack 给英文 424 条，App 只拿到 1 条）→ 用户看到「双语没了英语」。
+
+## 新增 `GET /jf/subs?src=<匿名静态流>[&id=<itemId>]`
+返回 `{"id":…, "level":"jellyfin|cache", "texts":{"zh":"<vtt>","en":"<vtt>"}}`。
+走打包那条路的同款解析（`_subtitle_texts`：ffprobe 源文件 → Jellyfin 文本轨 → _subs/ 缓存），
+拿到的轨比 App 自己按条目接口列的更全。实测该片 `zh 42989 字节 / en 30910 字节`（两条都全）。
+
+## 其它改动
+- `jfpack.fetch_subtitle_texts`：某条同语言轨**取到空内容**不再把该语言标记为「已取」
+  （否则后面的同语言轨全被跳过 → 该语言几乎是空的）。
+- `/jf/pack` 接受 `name=`（客户端直传片名）：在线字幕腿靠它检索公网字幕；此前靠 src 里的
+  device api_key 反查 /Items 会 401 → 「缺片名，跳过在线检索」。
+- 在线字幕腿触发条件：完全没字幕 → **缺任一语言**（单语片缺另一半也算）。
+- pack 的 `source.json` marker 里存片名（续跑 worker 由 /_jf/<id>/video.m3u8 触发，
+  拿不到请求参数里的 name）。
+
+## 重要事实（实测）
+- 那部在播的片当前媒体源 `9f9b3fe7…` 的**英文字幕在文件里就是空的**（`sub_en.vtt` 48 字节/1 条，
+  App 直取与 dvpack 打包结果一致）；早先 703 条英文属于**旧媒体源** `7ada8d22…`，
+  该源在 Jellyfin 里已不存在（条目被重新导入 → 媒体源 id 变了）。
+- **在线字幕腿在本机跑不通**（实测 `tools/subfetch.py --name "The Beast in Me"`）：
+  `[subhd]` DoH 解析失败、`[subcat]` curl rc=22、`[os]` 无可用候选 → 公网源被本机代理挡死。
+  想靠在线字幕补英文，得先解决出网（或换台机器跑这条腿）。
+
+# HANDOFF v46 (2026-11-29 19:12) — 修「同语言字幕轨取到空内容就跳过后面所有轨」
+
+## 症状
+某部片的英文字幕只有 **48 字节 / 1 条**（`sub_en.vtt`），中文却正常（32073 字节 / 506 条）。
+清缓存重打包后依旧如此 → 不是缓存问题，是取法的问题。
+
+## 根因
+`jfpack.fetch_subtitle_texts`：按语言遍历字幕流，同一语言只取**第一条**，而且
+**解码出空内容也算「取到了」**——于是 `texts[language] = 空` 把该语言标记为已取，
+后面的同语言轨全被 `language in texts` 跳过。只要 Jellyfin 把这条语言的第一条轨放在
+前面（哪怕是空的/坏的），该语言就几乎是空的。
+
+## 修复
+`dvpack/jfpack.py`：解码后若 `not text.strip()` → **不算取到**，`continue` 换下一条
+同语言轨（内层 URL 候选耗尽后，外层循环自然继续到下一条同语言轨）。
+
+## 现场提醒（2026-11-29 19:12）
+- 那部片（Beast，pack 目录 `_jf/9f9b3fe7…`）的英文字幕在 **Jellyfin 源里本身就只有 1 条**
+  （App 直取 Jellyfin 与 dvpack 打包结果一致）→ 修完仍是 48 字节，属**源数据缺失**，
+  不是打包器的锅。同目录另一部（`_jf/49640c33…`）英文 30859 字节，正常。
+- serve 由 launchd `com.dvpack.serve`（KeepAlive）托管：**改代码后 kill 掉进程它会自动
+  带新代码重启**，不必手工重启（手工 kill 也会被立刻拉起）。
+
 # HANDOFF v45 (2026-11-29 17:25) — 接手快照：三条链的现状、已定论的事实、卡点与动手顺序
 
 > 这是**跨仓库**的接手快照。三条链的详细记录在各自仓库：
@@ -4361,3 +4531,17 @@ E02 的包**已经完整且可播**，DV 信令全对；此前「打不开 / 只
 - 10 部 Profile 8：另做 RPU reshape 口径（`dvpack dvmeta reshape` / `dovi_tool -m 5`）；
 - Sean Combs 两集：重新下载；
 - `D:\movie\_dv` 里那 4 个样片（≈19GB）验完可以删。
+
+# HANDOFF 接续（2026-11-29 会话）— 读取交接 + 修 v48 字幕语义的两个红测试
+
+- 接手时工作区带着 v46–v48 三段未提交改动（+350 行：`/jf/subs`、`subs-put`、
+  缓存条数多者胜），HANDOFF 里 v47 段声称 883 passed，实际 2 红：
+  `test_subsource.py::TestResolveLocal` 的 `test_cache_fallback` /
+  `test_local_levels_never_fetch_online`——v48 把缓存填充条件改成
+  「cue 条数严格多者胜」后，零 cue 的合成夹具永远填不上缓存。
+- 修法：`_filled` 条件补「源缺该语言 → 非空缓存兜底」分支，条数相等仍信源。
+  缺则兜底 + 残缺则条数多者胜，两个意图并存。**883 passed / 22 skipped** 全绿。
+- PR #2（fix/lan-address，6 提交）仍 OPEN；origin/master 已推进到 6380b1d
+  （海报墙）+ v0.2.0 tag，未拉取。远端另有 dependabot/soupsieve 分支待处理。
+- 未提交改动仍整组留在工作区（含本 HANDOFF 补记与 subsource 修复），
+  等用户裁决提交方式——项目纪律：提交需用户明确选中。

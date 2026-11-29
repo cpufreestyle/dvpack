@@ -64,6 +64,13 @@ JFPURGE_PATH = "/jf/purge"
 #: 回答「能不能重新封装」。ok=false 的绝大多数是全零/截断文件——重封装救不了，
 #: 只能重新下载，App 据此提示并允许用户隐藏。
 JFPROBE_PATH = "/jf/probe"
+#: 按需取某片的字幕文本：GET /jf/subs?src=<匿名静态流>[&id=<itemId>]
+#:
+#: 为什么需要：App 走 Jellyfin 直连流时字幕没有 .vtt 可用，只能自己找。App 用
+#: Jellyfin **条目接口**列字幕轨，未必列全——实测同一部片 dvpack 用 ffprobe 拿到
+#: 英文 703 条，App 从条目接口只拿到 1 条 → 用户看到「双语没了英语」。
+#: 这里把 dvpack 的权威取法（ffprobe 源文件 + L1/L2 缓存）暴露给 App 用。
+JFSUBS_PATH = "/jf/subs"
 
 
 def _redact_secrets(text: str) -> str:
@@ -491,7 +498,8 @@ def _grow_playback(tmp: Path, out_dir: Path, stop: "threading.Event",
         print(f"[serve] 并段 {item_id} → {published} 段", flush=True)
 
 
-def _pack_full_swap(src: str, out_dir: Path, maps, texts, item_id: str) -> None:
+def _pack_full_swap(src: str, out_dir: Path, maps, texts, item_id: str,
+                    name: str = "") -> None:
     """全片打进兄弟临时目录，marker 落定后整体换装。
 
     绝不在播 stub 上原地重写：ffmpeg hls muxer 开写即把 video.m3u8 截断成
@@ -550,14 +558,16 @@ def _pack_full_swap(src: str, out_dir: Path, maps, texts, item_id: str) -> None:
         # EVENT 是「还会有更多分片」的声明，不能当终态交给电视：换装前收回
         # VOD + ENDLIST。只改列表头，分片一个字节都不碰。
         _seal_full_playlist(tmp)
-        _write_marker(
-            tmp,
-            {
-                "src": _src_fingerprint(src),
-                "seconds": 0.0,
-                "plen": _src_duration_seconds(src),
-            },
-        )
+        marker = {
+            "src": _src_fingerprint(src),
+            "seconds": 0.0,
+            "plen": _src_duration_seconds(src),
+        }
+        if name:
+            # 片名进 marker：续跑 worker（/_jf/<id>/video.m3u8 触发）拿不到请求
+            # 参数里的 name，在线字幕腿会退回「缺片名」而补不上英文。
+            marker["name"] = name
+        _write_marker(tmp, marker)
         if out_dir.exists():
             try:
                 _rename_swap(tmp, out_dir)
@@ -1181,11 +1191,19 @@ class HlsRequestHandler(SimpleHTTPRequestHandler):
                     try:
                         resolution = _subtitle_texts(src, root=self.directory)
                         _pack_full_swap(src, out_dir, VIDEO_AUDIO_MAPS,
-                                        resolution.texts, item_id)
+                                        resolution.texts, item_id,
+                                        name=str(meta.get("name") or ""))
                         with _RENEW_GUARD:
                             _RENEW_COUNT[item_id] = 0
-                        if not resolution.texts:
-                            self._spawn_online_subs(src, item_id, out_dir)
+                        from . import subs
+
+                        wanted = {lang for lang, *_ in subs.BILINGUAL_TRACKS}
+                        if not wanted.issubset(set(resolution.texts or {})):
+                            # 缺任一语言就补（单语片缺另一半也算）。
+                            self._spawn_online_subs(
+                                src, item_id, out_dir,
+                                name=str(meta.get("name") or ""),
+                            )
                     except Exception:
                         traceback.print_exc()
 
@@ -1201,6 +1219,9 @@ class HlsRequestHandler(SimpleHTTPRequestHandler):
             return
         if path == JFPROBE_PATH:
             self._jf_probe()
+            return
+        if path == JFSUBS_PATH:
+            self._jf_subs()
             return
         if path == JFPURGE_PATH:
             self._jf_purge()
@@ -1327,6 +1348,8 @@ class HlsRequestHandler(SimpleHTTPRequestHandler):
         src = (query.get("src") or [""])[0]
         item_id = (query.get("id") or [""])[0]
         raw_seconds = (query.get("seconds") or ["0"])[0]  # 0 = full source duration
+        # 客户端直传片名（App 有）：在线字幕腿要靠它检索公网字幕。
+        item_name = (query.get("name") or [""])[0]
         # audio=0 → 视频-only 打包（drop 音轨）。tvOS 上 eac3 音轨与 video track
         # 的 mdhd timescale 不同步时 AVPlayer 会在某一片之后 stall，实测停在第 8 片
         # 附近并触发自动重播。留 audio=1（默认）保持音画完整。
@@ -1503,6 +1526,10 @@ class HlsRequestHandler(SimpleHTTPRequestHandler):
                 else:
                     marker_seconds = warm
                 marker_meta = {"src": _src_fingerprint(src), "seconds": marker_seconds}
+                if item_name:
+                    # 存片名：续跑 worker（_maybe_renew_pack，由 /_jf/<id>/video.m3u8
+                    # 触发）拿不到请求参数里的 name，在线字幕腿就又变成「缺片名」。
+                    marker_meta["name"] = item_name
                 if marker_seconds == 0.0:
                     # plen=源时长，供读路径毒包识别；30 秒以内的短片没有全片
                     # 闸也不需要它。
@@ -1513,11 +1540,17 @@ class HlsRequestHandler(SimpleHTTPRequestHandler):
         # the worker takes the same non-reentrant lock, and holding it while
         # the 302 is still being written made the client see an empty reply.
         if _need_full_upgrade:
-            self._spawn_full_pack(src, item_id, maps)
-        if not texts:
-            # 无字幕片（全库 28 部）：后台在线腿试一把。抓取分钟级且只跑
-            # 守护线程，绝不占这条 302 请求——AVPlayer 等超时即「点片没反应」。
-            self._spawn_online_subs(src, item_id, out_dir)
+            self._spawn_full_pack(src, item_id, maps, name=item_name)
+        # 缺任一语言（双语口径 zh/en）就补：无字幕片全没、单语片缺另一半
+        # （实测有中文没英文的片，英文永远补不上）。抓取分钟级且只跑守护线程，
+        # 绝不占这条 302 请求——AVPlayer 等超时即「点片没反应」。
+        # name 由客户端直传（App 知道片名）：靠 src 里的 device api_key 反查
+        # /Items 会 401 → 「缺片名，跳过在线检索」→ 补不上。
+        from . import subs
+
+        wanted = {lang for lang, *_ in subs.BILINGUAL_TRACKS}
+        if not wanted.issubset(set(texts)):
+            self._spawn_online_subs(src, item_id, out_dir, name=item_name)
 
         self._send_pack_redirect(item_id, m5=rpu_m5)
 
@@ -1534,6 +1567,47 @@ class HlsRequestHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+
+    def _jf_subs(self) -> None:
+        """按需取某片的字幕文本：GET /jf/subs?src=<匿名静态流>[&id=<itemId>]。
+
+        返回 {"id":…, "level": "jellyfin|cache", "texts": {"zh": "<vtt>", "en": "<vtt>"}}。
+        走的是打包那条路的同款解析（_subtitle_texts：ffprobe 源文件 → Jellyfin 文本轨
+        → _subs/ 缓存），所以拿到的轨比 App 自己按条目接口列的更全。
+        """
+        query = parse_qs(urlsplit(self.path).query)
+        src = (query.get("src") or [""])[0]
+        item_id = (query.get("id") or [""])[0]
+        if not _valid_pack_src(src):
+            # 与 /jf/pack 同一口径：只允许内网 http 地址。
+            self.send_error(400, "src must be a private-network http url")
+            return
+        from . import subs
+
+        try:
+            res = _subtitle_texts(src, root=self.directory)
+        except Exception:
+            traceback.print_exc()
+            res = SubtitleResolution()
+        payload = {}
+        for lang, text in (res.texts or {}).items():
+            try:
+                payload[lang] = subs.to_vtt(text).decode("utf-8", "replace")
+            except Exception:
+                continue
+        print(
+            "[serve] /jf/subs %s：%s（%s）"
+            % (item_id or "?", "有" if payload else "无", res.level or "-"),
+            flush=True,
+        )
+        body = json.dumps(
+            {"id": item_id, "level": res.level, "texts": payload}, ensure_ascii=False
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def _jf_probe(self) -> None:
         """坏源探测：GET /jf/probe?src=<匿名静态流>[&id=<itemId>]。
@@ -1712,7 +1786,8 @@ class HlsRequestHandler(SimpleHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    def _spawn_full_pack(self, src: str, item_id: str, maps: tuple[str, ...]) -> None:
+    def _spawn_full_pack(self, src: str, item_id: str, maps: tuple[str, ...],
+                         name: str = "") -> None:
         """后台补全片：首包只打了 FAST_PACK_SECONDS 秒，这里接着打完整片。
 
         跑在 daemon 线程里，不阻塞 302 响应。补完后把 source.json 的 seconds
@@ -1757,7 +1832,8 @@ class HlsRequestHandler(SimpleHTTPRequestHandler):
                             # 换装进兄弟临时目录：绝不在播 stub 上原地重写
                             # video.m3u8（ffmpeg 开写即截断成 1 段 →
                             # AVPlayer 中场播放失败）。
-                            _pack_full_swap(src, out_dir, maps, texts, item_id)
+                            _pack_full_swap(src, out_dir, maps, texts, item_id,
+                                        name=name)
                             if not texts:
                                 self._spawn_online_subs(src, item_id, out_dir)
                         except Exception:
@@ -1772,7 +1848,8 @@ class HlsRequestHandler(SimpleHTTPRequestHandler):
         # thread releases it, then repacks to full duration.
         threading.Thread(target=worker, daemon=True).start()
 
-    def _spawn_online_subs(self, src: str, item_id: str, out_dir: Path) -> None:
+    def _spawn_online_subs(self, src: str, item_id: str, out_dir: Path,
+                           name: str = "") -> None:
         """后台在线补字幕：只在本地级颗粒无收时值得跑，绝不进 302 热路径。
 
         抓到的字幕落 _subs/ 缓存，并给已在播的包只换字幕轨；失败落负缓存，
@@ -1785,7 +1862,7 @@ class HlsRequestHandler(SimpleHTTPRequestHandler):
 
         def worker() -> None:
             try:
-                receipt = _online_subs_body(self.directory, src, item_id, out_dir)
+                receipt = _online_subs_body(self.directory, src, item_id, out_dir, name=name)
                 print("[serve] 在线字幕 %s：%s" % (item_id, receipt), flush=True)
             finally:
                 with _ONLINE_GUARD:

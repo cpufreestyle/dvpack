@@ -156,6 +156,50 @@ def _init(path: Path) -> int:
     return 0 if ok else 1
 
 
+def _subs_put(item: str, lang: str, file: Path, *, jf_dir: Path) -> int:
+    """subs-put 子命令：把一份字幕放进该片的字幕缓存（_subs/<src指纹>/<lang>.vtt）。
+
+    场景：Jellyfin 源里那条语言是空的（实测某片 en 轨只有 1 条）→ 手工补一份
+    英文。dvpack 解析字幕时按语言合并缓存（Jellyfin 缺的那条用缓存补），
+    所以放进去就生效；已打过包的片要先 purge 一次让字幕轨重写。
+    """
+    import json
+
+    from .subsource import subtitle_cache_dir
+    from .serve import _src_fingerprint
+
+    if not file.is_file():
+        print("失败：找不到字幕文件 %s" % file, file=sys.stderr)
+        return 2
+    marker = Path(jf_dir) / "_jf" / item / "source.json"
+    if not marker.is_file():
+        print("失败：找不到 %s（该片还没打过包？先播一次）" % marker, file=sys.stderr)
+        return 2
+    try:
+        src = json.loads(marker.read_text(encoding="utf-8")).get("src", "")
+    except Exception:
+        src = ""
+    if not src:
+        print("失败：%s 里没有 src" % marker, file=sys.stderr)
+        return 2
+    raw = file.read_text(encoding="utf-8", errors="replace")
+    if "-->" not in raw:
+        print("失败：%s 不像字幕文件（没有 --> 时间轴）" % file, file=sys.stderr)
+        return 2
+    from . import subs
+
+    body = subs.to_vtt(raw).decode("utf-8", "replace")
+    cache = subtitle_cache_dir(jf_dir, _src_fingerprint(src))
+    cache.mkdir(parents=True, exist_ok=True)
+    target = cache / ("%s.vtt" % lang)
+    target.write_text(body, encoding="utf-8")
+    print("已写入 %s（%d 字节，%d 条 cue）"
+          % (target, len(body.encode("utf-8")), body.count("-->")))
+    print("下次播放该片即生效；若打包产物已存在，先清一次："
+          " curl http://127.0.0.1:8899/jf/purge?id=%s" % item)
+    return 0
+
+
 def _subcheck(path: Path, *, as_json: bool = False) -> int:
     """subcheck 子命令：体检一个片目录（或批量扫描根）的中英字幕轨对齐。只读。"""
     import json
@@ -229,6 +273,16 @@ def main(argv: list[str] | None = None) -> int:
                     help="片目录（含 sub_zh.vtt/sub_en.vtt），或含多个片目录的根（批量扫描）")
     sc.add_argument("--json", action="store_true", help="输出 JSON（脚本消费用）")
 
+    sp2 = sub.add_parser(
+        "subs-put",
+        help="把一份字幕（zh/en）放进某片的字幕缓存：源里缺哪语种就补哪语种",
+    )
+    sp2.add_argument("item", help="片 id（打包目录名，如 _jf/<id>）")
+    sp2.add_argument("lang", choices=("zh", "en"), help="语种")
+    sp2.add_argument("file", type=Path, help="字幕文件（.srt/.vtt 都行，会归一成 VTT）")
+    sp2.add_argument("--jf-dir", type=Path, default=Path("_out/dv_p7_fix"),
+                     help="serve 根目录（默认 _out/dv_p7_fix）")
+
     au = sub.add_parser("audit", help="片库审计：按电视原生播放器口径分类（只读，不动文件）")
     native.add_arguments(au)
     nv = sub.add_parser("native", help="电视原生播放器链路：批量重封装成单个 MP4（原片只读）")
@@ -260,6 +314,8 @@ def main(argv: list[str] | None = None) -> int:
             return flow.run_from_args(args)
         if args.cmd == "subwarm":
             return subwarm.run_from_args(args)
+        if args.cmd == "subs-put":
+            return _subs_put(args.item, args.lang, args.file, jf_dir=args.jf_dir)
         if args.cmd == "subcheck":
             return _subcheck(args.path, as_json=args.json)
         if args.cmd == "audit":
