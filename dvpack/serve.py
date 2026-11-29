@@ -128,6 +128,11 @@ WARM_PACK_SECONDS = 180.0
 # _align_stub_to_full_pack）。客户端不需要自己 seek，之前那条作废。
 INSTANT_PACK_SECONDS = 20.0
 
+# 在线字幕触发阈值：某语言 cue 条数低于此值视为"缺"。Jellyfin 重导入会留
+# 1 条 48B 的残轨（9f9b3fe7 现场），按语言名判定永远不触发；正常字幕
+# 至少几十条，3 条是安全线。
+_MIN_SUB_CUES = 3
+
 # pack_source 的已知失败面。catch 不全就会炸穿连接——真链路实测过：
 # NotProbeable 穿堂而过，客户端只收到 http 000，serve 日志只剩半截。
 # 2026-09-26：launchd 出站被 TCC 拦成 EHOSTUNREACH，就是这个报文形状。
@@ -1660,10 +1665,21 @@ class HlsRequestHandler(SimpleHTTPRequestHandler):
         # 绝不占这条 302 请求——AVPlayer 等超时即「点片没反应」。
         # name 由客户端直传（App 知道片名）：靠 src 里的 device api_key 反查
         # /Items 会 401 → 「缺片名，跳过在线检索」→ 补不上。
+        # 语言"存在"不等于"够量"：Jellyfin 重导入会留下 1 条 48B 的残轨
+        # （9f9b3fe7 现场），按语言名判定会永远不触发在线腿。低于
+        # _MIN_SUB_CUES 条 cue 视为缺，走同一补取路径。
         from . import subs
 
         wanted = {lang for lang, *_ in subs.BILINGUAL_TRACKS}
-        if not wanted.issubset(set(texts)):
+
+        def _cue_count(lang: str) -> int:
+            return (texts.get(lang) or "").count("-->")
+
+        missing = {
+            lang for lang in wanted
+            if _cue_count(lang) < _MIN_SUB_CUES
+        }
+        if missing:
             self._spawn_online_subs(src, item_id, out_dir, name=item_name)
 
         self._send_pack_redirect(item_id, m5=rpu_m5)
@@ -2136,8 +2152,10 @@ def _online_subs_body(directory, src: str, item_id: str, out_dir: Path,
     """
     from . import subs, subsource
 
-    # 中文视频不需要字幕：片名含 CJK 时整体跳过在线腿
-    if name and _has_chinese(name):
+    # 中文视频跳过的是「为中文内容找中文字幕」；补英文不在其列——
+    # 国产剧 en 轨残缺（9f9b3fe7 现场）正是在线腿要补的场景。目标语言里
+    # 只剩 zh 一门（且片名是中文）时才没有在线检索的价值。
+    if name and _has_chinese(name) and set(subsource.LANGS) <= {"zh"}:
         return "中文视频，跳过字幕"
 
     if not subsource.online_enabled():
