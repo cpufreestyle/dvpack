@@ -4590,3 +4590,64 @@ E02 的包**已经完整且可播**，DV 信令全对；此前「打不开 / 只
 - origin 新增 tag `v0.2.0`、分支 `dependabot/uv/soupsieve-4.0`，均未处理。
 - v74「待办」不变：电视真机确认 → 16 部带字幕 P5 片就地替换 → 10 部 Profile 8
   做 reshape 口径 → Sean Combs 两集重新下载。
+
+## 2026-11-09 段：海报墙供给链优化（新模块 poster.py + serve /jf/img + 抽帧评分）
+
+### 现场审计（只读库直读 jellyfin.db + Jellyfin API，本机 .68 就是现网）
+- 68 部：65 部有 Primary 海报且有流；3 部无主图（iw3 25d71a0f…、Sean.Combs
+  两集 9967c193…/81f42434…）——比 v34 时的 4 部又少一部（用户重下生效）。
+- 65 张主海报合计 14.7MB，形状是混的：46 张 16:9 剧照（3840x2160）、9 张 2:3
+  海报（2060x3000）、10 张 2:1。此前"全是 2000x3000"的印象是只看了几部电影。
+- 海报墙每次进片库页把这 14.7MB 原图整个拉一遍，而墙卡在 4K 面板上只 400~600px
+  宽：九成字节被客户端当场缩掉。
+
+### 缩放语义实测（同一批图三种参数，65 张合计，ffprobe 校尺寸）
+    width=600                     等比不裁：16:9 出 600x338 22KB、2:3 出
+                                  600x874 150KB，全库 ~3.1MB（省 79%）
+    width=600&height=900          裁方图：全部出成 600x900，全库 ~4.8MB（省 68%）
+    fillWidth=600&fillHeight=900  覆盖式缩放不裁：16:9 被撑到 1600x900，
+                                  全库 ~9.5MB（只省 36%）
+→ 默认走 width-only：不裁就不会改变客户端今天看到的画面。**注意 Jellyfin 的
+  width+height 是裁剪语义**（16:9 剧照 +height=900 出来就是 600x900 方图），
+  与 fillWidth/fillHeight 的覆盖语义是两回事；早期方案照 Infuse 印象写了
+  fillWidth，实测只省 36%，已改。
+
+### 落地内容（本机 D:\aishare\repo\dvpack）
+- 新模块 `dvpack/poster.py`（236 行，纯 stdlib）：resized_image_url（src → 主海报
+  缩放 URL，api_key 从 src 继承不落盘；height 可选，None=不裁）、img_cache_path
+  （`_posters/img/<id>_600w_q88.jpg`，裁方图时 `<id>_600x900_q88.jpg`）、
+  img_size_params（h 可缺省）、frame_candidates / parse_signalstats /
+  frame_score（抽帧兜底的选帧逻辑）。
+- `serve.py` 新端点 `/jf/img?id=&src=[&w=&h=&q=]`：校验（ID_PATTERN + 私网 src +
+  resolve 防越界）→ 命中缓存直发 → 未命中经 4 路信号量向 Jellyfin 取缩放图，tmp +
+  os.replace 原子落盘 → 上游 400/404（无主图）回 404 让客户端回落 /jf/poster，其它
+  错 502，超 8MB 拒收。src 里 api_key 被 & 切成顶层参数时由 _reattach_src_token
+  补回（dvplay 直接插值不过编码的写法也放行）。
+- `_make_poster` 升级：老判据"JPEG ≥4000B 就算不黑"放过台标帧（有字形、体积过线）。
+  现在 5 个候选点（12/20/30/45/60%，短片只第 0 帧）+ 一趟 ffmpeg 同时抽帧和
+  signalstats,metadata=print 量 YAVG/YMIN/YMAX/SATAVG 评分：死黑/死白/纯平出局，
+  中间调+动态范围+彩度胜出，≥GOOD_ENOUGH 提前收工（通常第一个点就命中，不比老代码
+  多花一趟 seek）；量不到时退回体积判据；最后一候选无条件保底（iw3 每帧全同，
+  行为不变）。分辨率 400x600 → 600x900。
+- `_jf_purge` 连带删 `_posters/img/<id>_*.jpg`。
+- 测试：新 `tests/test_poster.py` 75 例 + `tests/test_serve.py` 增 22 例（端点全分支
+  + 真 ffmpeg 抽帧：富帧/短片/全黑/纯色/坏源）。全量 **800 passed / 24 skipped / 28 failed**（本轮收尾实测, 50.8s）。
+  28 个 failed 是**改动前就有的同一批**: 把本轮四个文件 stash 掉跑基线得
+  `28 failed / 696 passed / 24 skipped`, 失败清单 `Compare-Object` 逐条
+  比对**完全一致** —— 本轮 +104 条全过, 没有引入新失败。失败面: POSIX 600
+  模式、/usr/bin/curl、test_dvassert 的缺工具/找不到 bash、test_jfpack 的
+  507/502(没起 Jellyfin 上游)、test_relay、subfetch 被 gitignore——20 个 failed 与基线逐条一致（Windows 环境性：POSIX 600 模式、
+  /usr/bin/curl、tools/subfetch.py 被 gitignore 而本机没有、pid 语义），
+  另有 tests/test_subfetch.py 本机收集即报错（同上原因，--ignore 绕过）。
+
+### 真机验证（.68 Jellyfin 12.1，只读 key）
+- /jf/img 端到端：16:9 剧照 → 600x338 23KB；带 h=900 → 600x900 46KB；缓存落
+  `_posters/img/<id>_600w_q88.jpg`；第二趟换错 token 仍 200（证明命中缓存不打上游）。
+- 3 部无主图条目 → 404 no primary image（客户端据此回落 /jf/poster 抽帧兜底）。
+
+### dvplay 侧待改（Mac 上，本机做不了）
+`ContentView.packPosterURL`（1419~1435 行）：有 Primary tag 时，从直连 Jellyfin
+原图改为指向 `http://<serve>:8899/jf/img?id=<itemId>&src=<JF全URL带api_key>`；
+墙卡若要统一 2:3 方图就再带 `&w=600&h=900`（Jellyfin 裁好），焦点全屏背景图带
+`&w=1920&h=1080`。src 可直接插值（serve 会补回被 & 切走的 api_key），也可百分号
+编码，两种都放行。无 Primary tag 仍回落 `/jf/poster`（逻辑不变）。
