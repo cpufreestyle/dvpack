@@ -37,12 +37,21 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import remux
-from .bmff import parse_file
+from .bmff import moov_is_front, parse_file
 from .probe import NotProbeable, SourceInfo, probe
 from .tools import DOVI_TOOL, FFMPEG, ffmpeg_timeout, require
 
 #: 会被扫进片库的扩展名。Jellyfin/NAS 上 DV 片源就这几种容器。
 MEDIA_EXTS = frozenset({".mkv", ".mp4", ".m4v", ".mov", ".ts", ".webm"})
+
+#: moov 前置（faststart）。它管的是**起播速度与进度条可用性**：
+#: moov 是索引（时长/采样表），排在 mdat 之后时，走网络渐进拉取（HTTP / SMB 流式）
+#: 的播放器必须先把整个文件拉下来才能建索引 → 起播慢、进度条拖不动。
+#: 2026-11-29 真机复核（MAGE20-A1）：**本地文件**即使 moov 在尾也能播完、也能续播，
+#: 所以 faststart 不是断点续播的唯一开关；真正的开关在电视端（见 TV_RESUME_RULES）。
+#: 同日实测：真机验收样本 tcl-dv-fixed-30s.mp4 的 moov 在文件头（ftyp/moov/free/mdat），
+#: 而 native 工具的产物 moov 落在文件尾（ftyp/free/mdat/moov）——两者在起播/seek 上不是一回事。
+FASTSTART_FLAGS = ("-movflags", "+faststart")
 
 #: ffprobe 的 format_name 里出现任一子串即认为是 MP4 家族（能拆 stsd 才有 fourcc/dvC 可判）
 _MP4_HINTS = ("mp4", "mov", "isom", "m4v", "3gp")
@@ -69,6 +78,8 @@ class NativeVerdict:
 
     action: fix=要重封装 / ok=已合规 / skip=本来就不该进这条链 / error=探测失败
     reasons: 需要动的项（fix）或不动的理由（skip），逐条可读。
+    duration: 片长（秒），0 = 探测不到。
+    moov_front: moov 是否排在 mdat 之前；None = 判不出来或与本判据无关。
     """
 
     action: str
@@ -77,6 +88,8 @@ class NativeVerdict:
     colour: str = ""
     dovi: str = ""
     signalling: str = ""
+    duration: float = 0.0
+    moov_front: bool | None = None
 
     @property
     def needs_fix(self) -> bool:
@@ -88,15 +101,35 @@ def _is_mp4ish(source: SourceInfo) -> bool:
     return any(hint in fmt for hint in _MP4_HINTS)
 
 
-def classify(source: SourceInfo, dv_box: str = "", sample_entry: str = "") -> NativeVerdict:
-    """按原生播放器口径判定；`dv_box` / `sample_entry` 来自 bmff 拆 moov（非 MP4 传空）。"""
+def classify(
+    source: SourceInfo,
+    dv_box: str = "",
+    sample_entry: str = "",
+    moov_front: bool | None = None,
+) -> NativeVerdict:
+    """按原生播放器口径判定；`dv_box` / `sample_entry` 来自 bmff 拆 moov（非 MP4 传空）。
+
+    `moov_front` = moov 是否排在 mdat 之前（faststart 形态）：
+      · True  → 索引在前，起播快、网络流式拉取下进度条可拖；
+      · False → 索引在文件尾，走**网络渐进拉取**（HTTP / SMB 流式）时播放器得先把
+        整个文件拉下来才能建索引，起播慢、进度条可能拖不动 → 判 fix；
+        ⚠️ 2026-11-29 真机复核：本地文件（可随机读）即使 moov 在尾也能播完、也能续播，
+        「moov 在尾 = 不能续播」是旧结论，别再这么说。
+      · None  → 判不出来或与本判据无关（非 MP4 容器），不据此下结论。
+    """
     video = source.video
     dovi = video.dovi
     colour = (
         f"{video.color_range or '?'}/{video.color_primaries or '?'}/"
         f"{video.color_transfer or '?'}/{video.color_space or '?'}"
     )
-    base = dict(container=source.format_name, colour=colour, dovi=str(dovi))
+    base = dict(
+        container=source.format_name,
+        colour=colour,
+        dovi=str(dovi),
+        duration=source.duration,
+        moov_front=moov_front,
+    )
 
     if video.codec != "hevc":
         # 电视的 media_codecs 还列了 AVC/AV1 的 DV 解码器，但那条路在这台机器上没验收过
@@ -149,6 +182,12 @@ def classify(source: SourceInfo, dv_box: str = "", sample_entry: str = "") -> Na
         reasons.append(f"sample entry 是 {sample_entry}，不是 dvh1")
     if dv_box and dv_box != "dvcC":
         reasons.append(f"DV 配置 box 是 {dv_box}，要规范名 dvcC")
+    if moov_front is False:
+        reasons.append(
+            "moov 排在 mdat 之后（索引在文件尾）：走网络渐进拉取（HTTP/SMB 流式）时"
+            "播放器要读完整个文件才能建索引，起播慢、进度条可能拖不动，"
+            "要重封装成 moov 前置（本地文件实测仍可播可续播）"
+        )
     if dovi.profile == 8:
         reasons.append(
             "Profile 8：这台电视只真机验收过 P5；产物按源签 dvcC 未转签 P5，"
@@ -165,6 +204,8 @@ def inspect(path: str | Path) -> NativeVerdict:
     """探测一个文件：ffprobe 读色彩/DV record，MP4 再拆 moov 读 fourcc 与 dvC box。
 
     拆 moov 只做有界读（`bmff.parse_file` 只把 moov 读进内存），扫全库不会把整片拖一遍。
+    MP4 还要看 moov 是否排在 mdat 之前（faststart）——它决定走网络渐进拉取时的起播速度
+    与进度条可用性（2026-11-29 真机复核：本地文件不受影响，见 FASTSTART_FLAGS 注释）。
     """
     path = Path(path)
     try:
@@ -172,26 +213,141 @@ def inspect(path: str | Path) -> NativeVerdict:
     except (NotProbeable, FileNotFoundError, OSError) as exc:
         return NativeVerdict(ACTION_ERROR, (f"探测失败：{exc}",))
     dv_box = sample_entry = ""
+    moov_front: bool | None = None
     if _is_mp4ish(source):
         report = parse_file(path)
         video = report.video
         if video is not None:
             dv_box = video.dv_box or ""
             sample_entry = video.sample_entry_type or ""
-    return classify(source, dv_box, sample_entry)
+        moov_front = moov_is_front(path)
+    return classify(source, dv_box, sample_entry, moov_front)
+
+
+#: 电视端「断点续播」的真机实测规则（2026-11-29，型号 MAGE20-A1 / com.tcl.ui_mediaCenter）。
+#: 这些是**电视的行为**，dvpack 只能适配、不能改——写在这里是为了让判定、文档、
+#: 验收脚本同源，别各处各说一套。
+TV_RESUME_RULES: tuple[str, ...] = (
+    "书签由电视端写，触发条件是**切后台（HOME）**，不是关闭播放器（BACK）："
+    "实测 HOME 后重进从上次位置继续（78.5s→78.9s，两次独立复现），"
+    "BACK 关闭后重进从头播（4 次复现一致）。用 BACK 关掉播放器 = 不留书签",
+    "书签按**文件绝对路径**记（toFileUri）→ 产物挪位置/改名 = 换书签名，续播归零",
+    "书签只在电视浏览得到的共享里生效 → 产物必须落在电视能看到的共享**内部**",
+    "moov 是否前置对**本地文件**的续播无影响（本地可随机读，moov 在尾也能续上）；"
+    "它决定的是**网络渐进拉取**（HTTP / SMB 流式）下的起播速度与进度条可用性",
+)
+
+
+@dataclass(frozen=True)
+class ResumeCheck:
+    """一个文件在「电视断点续播」上的就绪度。
+
+    ready 只覆盖 dvpack 能负责的部分（DV 信令口径、容器、moov 位置）；
+    电视端那部分（书签写入时机、路径绑定）在 TV_RESUME_RULES 里。
+    """
+
+    path: str
+    ready: bool
+    duration: float = 0.0
+    moov_front: bool | None = None
+    notes: tuple[str, ...] = ()
+
+    @property
+    def status(self) -> str:
+        return "可续播" if self.ready else "不可续播"
+
+    def describe(self) -> str:
+        bits = [f"{self.status}  {self.path}"]
+        if self.duration:
+            bits.append(f"时长 {self.duration:.0f}s")
+        if self.moov_front is True:
+            bits.append("moov 前置")
+        elif self.moov_front is False:
+            bits.append("moov 在尾")
+        for note in self.notes:
+            bits.append(f"· {note}")
+        return "  ".join(bits)
+
+
+def resume_check(path: str | Path) -> ResumeCheck:
+    """判定一个产物在电视上能不能「断点继续播」（只读，不动文件）。
+
+    判据分工：dvpack 负责「电视会不会按 DV 片源收」与「起播/seek 是否顺畅」；
+    「电视什么时候写书签、书签绑哪个路径」是电视端行为，见 TV_RESUME_RULES。
+    """
+    path = Path(path)
+    verdict = inspect(path)
+    if verdict.action == ACTION_ERROR:
+        reason = verdict.reasons[0] if verdict.reasons else "未知"
+        return ResumeCheck(str(path), False, 0.0, None, (f"探测失败：{reason}",))
+    notes: list[str] = []
+    ready = True
+    if verdict.action != ACTION_OK:
+        ready = False
+        reason = verdict.reasons[0] if verdict.reasons else "不合规"
+        notes.append(f"电视端判定为 {verdict.action}：{reason}")
+    if verdict.moov_front is False:
+        notes.append("moov 在文件尾：网络渐进拉取下起播慢、进度条可能拖不动（本地播放实测不影响续播）")
+    return ResumeCheck(
+        path=str(path),
+        ready=ready,
+        duration=verdict.duration,
+        moov_front=verdict.moov_front,
+        notes=tuple(notes),
+    )
+
+
+def resume_report(paths: list[Path]) -> int:
+    """打印断点续播就绪度 + 电视端规则 + 验收协议；有不可续播项返回 1。"""
+    files = iter_media(paths) if any(Path(p).is_dir() for p in paths) else [Path(p) for p in paths]
+    if not files:
+        print("没找到媒体文件")
+        return 1
+    bad = 0
+    for path in files:
+        check = resume_check(path)
+        if not check.ready:
+            bad += 1
+        print(check.describe())
+    print()
+    print("电视端断点续播规则（2026-11-29 真机实测，dvpack 改不了，只能适配）：")
+    for rule in TV_RESUME_RULES:
+        print(f"  · {rule}")
+    print()
+    print("真机验收（HOME 协议，务必用 HOME 而不是 BACK）：")
+    print("  scripts/verify-resume-tv.sh <电视上的文件路径> [--play 80]")
+    return 1 if bad else 0
 
 
 def native_command(src: Path, dst: Path, source: SourceInfo) -> list[str]:
     """重封装命令：不重编码，只把容器、fourcc、dvcC、SPS VUI 颜色签成验收口径。
 
     flag 全部取自 remux 的唯一实现，避免第二套 DV 信令写法漂移：
-      · `DV_VIDEO_FLAGS`：`-tag:v dvh1 -strict unofficial`，少了 -strict ffmpeg 拒绝写配置 box；
+      · `DV_VIDEO_FLAGS`：`-tag:v dvh1 -strict unofficial`，少了 -strict ffmpeg 拒绝写配置盒；
       · `colorimetry_flags()`：容器层写 colr（当前口径 = 显式 BT.2020/PQ/BT.2020nc + tv）；
       · `dv_signalling_bsf(source)`：SPS VUI 重写 + MKV 源的参数集注入链。
-    只搬第 1 路视频 + 第 1 路音轨（与 2026-11-22 验收样本一致），字幕不带——
-    原生播放器读 MP4 里 mov_text 字幕的行为没在这台电视上验过，不猜。
+
+    轨道映射按源的实际轨道数决定（2026-11-29 真片库口径）：
+      · 视频只搬第 1 路（`0:v:0`）——有些发行组把封面图塞成第 2 路 mjpeg，
+        一起搬会被 `-tag:v dvh1` 误标成 DV 视频流；
+      · 音轨搬**全部**（`0:a?`）——多音轨片源里第 2/3 条是 2ch 降混，
+        丢掉就是丢内容；电视默认仍播第 1 条主音轨；
+      · 字幕：源字幕**全是文本**时一起搬，MP4 里转 `mov_text`（`-c:s mov_text`）。
+        图像字幕（pgssub/dvdsub）MP4 装不下，不搬。
+        ⚠️ 电视读 MP4 里 mov_text 的行为尚未在这台电视上实测过——
+        样片已放在 `dv_fixed` 共享里待真机确认，确认前不要全量替换带字幕的片源。
+
+    `-movflags +faststart` 是 moov 前置：索引排在码流之前，播放器起播即可定位任意时间点
+    （走网络渐进拉取时尤其明显，索引在尾就得先把整片拉下来）。
+    代价是 ffmpeg 多一遍 IO（不额外占磁盘：实测峰值 = 终值）。
+    ⚠️ 它不是「断点继续播」的唯一开关——真正决定续播成立与否的在电视端，见 TV_RESUME_RULES。
     """
     bsf = remux.dv_signalling_bsf(source)
+    subs = source.subtitle_streams
+    text_subs = bool(subs) and all(s.is_text for s in subs)
+    maps = ["-map", "0:v:0", "-map", "0:a?"]
+    if text_subs:
+        maps += ["-map", "0:s?"]
     argv = [
         str(require(FFMPEG)),
         "-hide_banner",
@@ -200,11 +356,16 @@ def native_command(src: Path, dst: Path, source: SourceInfo) -> list[str]:
         "-y",
         "-i",
         str(src),
-        *remux.VIDEO_AUDIO_MAPS,
+        *maps,
         "-c",
         "copy",
+    ]
+    if text_subs:
+        argv += ["-c:s", "mov_text"]
+    argv += [
         *remux.DV_VIDEO_FLAGS,
         *remux.colorimetry_flags(),
+        *FASTSTART_FLAGS,
     ]
     if bsf:
         argv += ["-bsf:v", ",".join(bsf)]
@@ -304,6 +465,18 @@ def remux_native(
     if verdict.action != ACTION_OK:
         dst.unlink(missing_ok=True)
         return NativeResult(src, dst, "verify-fail", verdict, "; ".join(verdict.reasons) or detail)
+    # 续播前提的独立复核：inspect 里 moov 判据只影响判定（ACTION_OK 时已蕴含
+    # moov 前置），但「能不能 seek」是这条链的交付点，值得再单独坐实一次，
+    # 免得将来有人改了判定口径、把不能 seek 的产物当成合格品放行。
+    # 判据用「必须为 True」：判不出来（None）也不放行——交付物是能给电视播的
+    # 完整 MP4，连 moov 在哪都读不出来就没有交付价值。
+    if moov_is_front(dst) is not True:
+        dst.unlink(missing_ok=True)
+        return NativeResult(
+            src, dst, "verify-fail", verdict,
+            "产物 moov 不在 mdat 之前（索引在文件尾），播放器无法 seek、断点续播不成立",
+        )
+    detail += " faststart=是"
     if check_rpu:
         n = _rpu_bytes(dst)
         if n == 0:
@@ -414,6 +587,86 @@ def summarize(rows: list[AuditRow]) -> str:
     )
 
 
+@dataclass(frozen=True)
+class SpacePlan:
+    """整批空间预算：产物要占多少、目标卷剩多少、够不够。
+
+    为什么要有整批这一层：逐片守门（每片都重读「当前剩余空间」）只能保证
+    「下一片装得下」，装不下时会在中途停批——**已经落盘的产物不回收**，
+    磁盘被写满的那一下就很难看。整批预算是提前把账算清。
+    """
+
+    fix_count: int
+    need_bytes: int          # 产物总占用（待修片总大小，-c copy 不重编码 ≈ 1.0 倍）
+    free_bytes: int          # 产物目录所在卷的剩余
+    reserve_bytes: int       # 要留的余量
+    limited: bool = False    # 是否被 --limit 截断（只算前 N 部）
+
+    @property
+    def required_bytes(self) -> int:
+        """要腾出多少：产物 + 保留余量。"""
+        return self.need_bytes + self.reserve_bytes
+
+    @property
+    def enough(self) -> bool:
+        return self.free_bytes >= self.required_bytes
+
+    @property
+    def shortfall_bytes(self) -> int:
+        return max(0, self.required_bytes - self.free_bytes)
+
+    def describe(self, out_dir: Path) -> str:
+        gb = 1024**3
+        head = (
+            f"待重封装 {self.fix_count} 部，产物共需 {self.need_bytes / gb:.1f}GB"
+            f"（保留 {self.reserve_bytes / gb:.0f}GB，共要腾 {self.required_bytes / gb:.1f}GB）"
+        )
+        if self.limited:
+            head += "（受 --limit 限制，只算前 N 部）"
+        where = f"产物目录 {out_dir} 所在卷"
+        if self.enough:
+            return f"{head}；{where}剩余 {self.free_bytes / gb:.1f}GB —— 空间够"
+        return (
+            f"{head}；{where}剩余 {self.free_bytes / gb:.1f}GB —— "
+            f"缺 {self.shortfall_bytes / gb:.1f}GB，整批装不下"
+        )
+
+
+def _write_csv(path: Path, rows: list[AuditRow]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row.as_dict())
+
+
+def plan_space(
+    rows: list[AuditRow],
+    out_dir: Path,
+    *,
+    reserve_bytes: int,
+    limit: int = 0,
+) -> SpacePlan:
+    """算出整批的空间预算（只读，不碰文件系统除读卷剩余量）。
+
+    `limit` > 0 时只统计前 N 部待修片——`--limit` 就是「只出前 N 部」的语义，
+    预算也该按实际要出的量算，不然会报一个吓人的「缺 2TB」。
+    """
+    fix_rows = [r for r in rows if r.action == ACTION_FIX]
+    limited = bool(limit) and len(fix_rows) > limit
+    if limited:
+        fix_rows = fix_rows[:limit]
+    need = sum(r.size for r in fix_rows)
+    return SpacePlan(
+        fix_count=len(fix_rows),
+        need_bytes=need,
+        free_bytes=_free_bytes(Path(out_dir)),
+        reserve_bytes=reserve_bytes,
+        limited=limited,
+    )
+
+
 def add_arguments(parser) -> None:
     parser.add_argument("paths", type=Path, nargs="+", help="片库目录或单个文件（可给多个）")
     parser.add_argument("--csv", type=Path, default=None, help="审计报告写到 CSV")
@@ -453,12 +706,32 @@ def run_from_args(args, *, fix: bool) -> int:
     reserve_bytes = int(args.reserve * 1024**3)
     stopped = ""
 
+    # 先只读扫一遍，把判定与大小都拿到手，才能在**动手之前**把空间账算清。
+    # 之前是先出片后报账，等于事后才告诉用户磁盘不够——那时已经白跑了一遍。
     for path in files:
         row = audit_row(path)
         rows.append(row)
         label = row.action
         extra = f" [{row.colour}]" if row.action == ACTION_FIX else ""
         print(f"{label:>6}  {path}  {row.reasons or row.signalling}{extra}")
+
+    plan = plan_space(rows, args.out, reserve_bytes=reserve_bytes, limit=args.limit)
+    print(plan.describe(args.out))
+    if fix and not plan.enough and not args.dry_run:
+        # 空间不够就别开跑：跑一半停批，磁盘写满的那一下比现在说清楚更难受。
+        # 原片一律不动，本命令还没开始出片，所以也没有产物需要回收。
+        # 这行走 stdout（不是 stderr）：它是正常的流程反馈，混在 stderr 里
+        # 会因为缓冲差异而插到别处去，输出顺序乱掉。
+        print(
+            f"STOP   空间不足，不开跑：缺 {plan.shortfall_bytes / 1024**3:.1f}GB。"
+            f"换 -o 指向空间更足的卷，或用 --limit 先出前几部。"
+        )
+        if args.csv:
+            _write_csv(args.csv, rows)
+            print(f"报告：{args.csv}")
+        return 1
+
+    for path, row in zip(files, rows):
         if not fix or row.action != ACTION_FIX:
             continue
         if args.limit and fixed >= args.limit:
@@ -498,12 +771,7 @@ def run_from_args(args, *, fix: bool) -> int:
         else:
             print(f"重封装完成 {done} 个，产物在 {args.out}；原片一律未改动。")
     if args.csv:
-        args.csv.parent.mkdir(parents=True, exist_ok=True)
-        with args.csv.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS)
-            writer.writeheader()
-            for row in rows:
-                writer.writerow(row.as_dict())
+        _write_csv(args.csv, rows)
         print(f"报告：{args.csv}")
     bad = [r for r in rows if r.action == ACTION_ERROR] + [r for r in results if r.status not in ("fixed", "exists", "dry-run")]
     return 1 if (stopped or bad) else 0

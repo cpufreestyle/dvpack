@@ -139,7 +139,7 @@ def test_native_command_carries_verified_signalling():
     assert "-tag:v dvh1 -strict unofficial" in text
     for flag in ("-color_range tv", "-color_primaries bt2020", "-color_trc smpte2084", "-colorspace bt2020nc"):
         assert flag in text, f"原生口径要显式签满色彩三件套 + limited：缺 {flag}"
-    assert "-map 0:v:0 -map 0:a:0?" in text, "与 2026-11-22 验收样本同一选流口径（不带字幕）"
+    assert "-map 0:v:0 -map 0:a?" in text, "只搬第 1 路视频（封面 mjpeg 不能一起搬），音轨全搬（多音轨不丢内容）"
     # MKV 源要注入参数集 + 重写 SPS VUI 的 range 位
     assert "hevc_mp4toannexb" in text and "extract_extradata" in text
     assert "hevc_metadata=video_full_range_flag=0:colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9" in text
@@ -149,6 +149,34 @@ def test_native_command_skips_annexb_chain_for_mp4_source():
     cmd = " ".join(native.native_command(Path("/a/b.mp4"), Path("/o/b-dv.mp4"), source()))
     assert "hevc_mp4toannexb" not in cmd, "MP4 源自带参数集，无谓改写会白搬一遍"
     assert "hevc_metadata=" in cmd
+
+
+def _source_with_subs(codecs: list[str]) -> "native.SourceInfo":
+    """构造带字幕流的 SourceInfo（codec 决定 is_text）。"""
+    streams = [
+        copy.deepcopy(VIDEO_P5),
+        {"index": 1, "codec_type": "audio", "codec_name": "eac3"},
+    ]
+    for i, codec in enumerate(codecs, start=2):
+        streams.append({"index": i, "codec_type": "subtitle", "codec_name": codec})
+    return parse_probe_json(
+        {"streams": streams, "format": {"format_name": "matroska,webm", "duration": "30.0", "size": "123"}},
+        Path("/movie/f.mkv"),
+    )
+
+
+def test_text_subtitles_are_carried_as_mov_text():
+    cmd = " ".join(native.native_command(Path("/a/b.mkv"), Path("/o/b-dv.mp4"), _source_with_subs(["subrip"])))
+    assert "-map 0:s?" in cmd, "文本字幕要一起搬，替原片时不能把字幕丢了"
+    assert "-c:s mov_text" in cmd, "MP4 里文本字幕只能是 mov_text"
+    assert "-map 0:a?" in cmd
+
+
+def test_image_subtitles_are_not_carried():
+    """pgssub/dvdsub 是图像，MP4 装不下——不能 map，否则 ffmpeg 直接报错。"""
+    cmd = " ".join(native.native_command(Path("/a/b.mkv"), Path("/o/b-dv.mp4"), _source_with_subs(["hdmv_pgs_subtitle"])))
+    assert "-map 0:s?" not in cmd, "图像字幕不能进 MP4"
+    assert "-c:s mov_text" not in cmd
 
 
 def test_mirror_target_keeps_library_layout():
@@ -195,11 +223,23 @@ def _stub_run(monkeypatch, *, returncode=0, stderr=""):
     def fake_run(argv, **kwargs):
         calls.append(list(argv))
         if returncode == 0:
-            Path(argv[-1]).write_bytes(b"payload")
+            Path(argv[-1]).write_bytes(_faststart_mp4())
         return _Proc(returncode, stderr)
 
     monkeypatch.setattr(native.subprocess, "run", fake_run)
     return calls
+
+
+def _faststart_mp4() -> bytes:
+    """造一个 moov 在 mdat 之前的最小 MP4（faststart 形态）。
+
+    产物复检会独立坐实 moov 位置，假产物必须长得像真产物，
+    否则测试锁的就不是真实行为（2026-11-29 加 faststart 复检时踩到）。
+    """
+    def box(kind: bytes, size: int) -> bytes:
+        return size.to_bytes(4, "big") + kind + b"\0" * (size - 8)
+
+    return box(b"ftyp", 16) + box(b"moov", 24) + box(b"mdat", 16)
 
 
 def _stub_verdict_ok(monkeypatch):
@@ -224,7 +264,7 @@ def test_remux_native_writes_temp_name_then_renames(tmp_path, monkeypatch):
     res = native.remux_native(tmp_path / "m.mkv", dst)
 
     assert res.status == "fixed"
-    assert dst.read_bytes() == b"payload"
+    assert dst.read_bytes() == _faststart_mp4()
     assert Path(calls[0][-1]).name == "m-dv.part.mp4"
     assert not list(tmp_path.rglob("*.part*")), "临时名要收干净"
 
@@ -282,3 +322,277 @@ def test_remux_native_dry_run_prints_command_and_writes_nothing(tmp_path, monkey
     assert res.status == "dry-run"
     assert "-tag:v dvh1" in res.detail
     assert not (tmp_path / "out").exists()
+
+
+# --------------------------------------------------------------------------- 断点续播（faststart）
+
+
+def test_native_command_requests_faststart():
+    """moov 必须前置：索引在文件尾的话媒体中心没法 seek，进度条拖不动。"""
+    cmd = " ".join(native.native_command(Path("/a/b.mkv"), Path("/o/b-dv.mp4"), source(fmt="matroska,webm")))
+    assert "-movflags +faststart" in cmd
+
+
+def test_classify_flags_moov_after_mdat_as_fix():
+    verdict = native.classify(source(), "dvcC", "dvh1", moov_front=False)
+    assert verdict.action == native.ACTION_FIX
+    assert any("moov" in r for r in verdict.reasons), verdict.reasons
+
+
+def test_classify_accepts_moov_front():
+    assert native.classify(source(), "dvcC", "dvh1", moov_front=True).action == native.ACTION_OK
+
+
+def test_classify_ignores_unknown_moov_position():
+    """判不出来（None）不等于不满足——不能因为读不到布局就判 fix。"""
+    assert native.classify(source(), "dvcC", "dvh1", moov_front=None).action == native.ACTION_OK
+
+
+def test_moov_is_front_reads_top_level_layout(tmp_path):
+    def box(kind: bytes, size: int) -> bytes:
+        return size.to_bytes(4, "big") + kind + b"\0" * (size - 8)
+
+    front = tmp_path / "front.mp4"
+    front.write_bytes(box(b"ftyp", 16) + box(b"moov", 24) + box(b"mdat", 16))
+    back = tmp_path / "back.mp4"
+    back.write_bytes(box(b"ftyp", 16) + box(b"mdat", 16) + box(b"moov", 24))
+    junk = tmp_path / "junk.mp4"
+    junk.write_bytes(b"not a box at all")
+
+    assert native.moov_is_front(front) is True
+    assert native.moov_is_front(back) is False
+    assert native.moov_is_front(junk) is None
+
+
+def test_remux_native_discards_output_when_moov_not_front(tmp_path, monkeypatch):
+    """复检独立坐实 moov 位置：索引在尾的产物一律删掉，不进片库。"""
+    monkeypatch.setattr(native, "probe", lambda p: source(fmt="matroska,webm"))
+    _stub_verdict_ok(monkeypatch)
+
+    def box(kind: bytes, size: int) -> bytes:
+        return size.to_bytes(4, "big") + kind + b"\0" * (size - 8)
+
+    def fake_run(argv, **kwargs):
+        Path(argv[-1]).write_bytes(box(b"ftyp", 16) + box(b"mdat", 16) + box(b"moov", 24))
+        return _Proc(0, "")
+
+    monkeypatch.setattr(native.subprocess, "run", fake_run)
+    dst = tmp_path / "out" / "m-dv.mp4"
+
+    res = native.remux_native(tmp_path / "m.mkv", dst)
+
+    assert res.status == "verify-fail"
+    assert not dst.exists(), "不能 seek 的产物不能进片库"
+    assert not list(tmp_path.rglob("*.part*"))
+
+
+# --------------------------------------------------------------------------- 整批空间预检
+
+
+def _rows(*sizes: int) -> list:
+    return [
+        native.AuditRow(f"f{i}", native.ACTION_FIX, "mkv", "pc/x/y/z", "P5", "", "容器", size)
+        for i, size in enumerate(sizes)
+    ]
+
+
+def test_plan_space_counts_only_fix_rows(monkeypatch, tmp_path):
+    """只有待修的片子要出产物；ok/skip 的不占空间。"""
+    monkeypatch.setattr(native, "_free_bytes", lambda p: 100 * 1024**3)
+    rows = _rows(10 * 1024**3, 20 * 1024**3)
+    rows.append(native.AuditRow("ok", native.ACTION_OK, "mp4", "", "", "", "", 99 * 1024**3))
+
+    plan = native.plan_space(rows, tmp_path, reserve_bytes=2 * 1024**3)
+
+    assert plan.fix_count == 2
+    assert plan.need_bytes == 30 * 1024**3, "ok 的片子不出产物，不该计入"
+    assert plan.enough is True
+
+
+def test_plan_space_detects_shortfall(monkeypatch, tmp_path):
+    monkeypatch.setattr(native, "_free_bytes", lambda p: 5 * 1024**3)
+    rows = _rows(10 * 1024**3, 20 * 1024**3)
+
+    plan = native.plan_space(rows, tmp_path, reserve_bytes=2 * 1024**3)
+
+    assert plan.enough is False
+    assert plan.required_bytes == 32 * 1024**3
+    assert plan.shortfall_bytes == 27 * 1024**3
+
+
+def test_plan_space_respects_limit(monkeypatch, tmp_path):
+    """--limit 就是「只出前 N 部」，预算按实际要出的量算，别报个吓人的缺 2TB。"""
+    monkeypatch.setattr(native, "_free_bytes", lambda p: 100 * 1024**3)
+    rows = _rows(50 * 1024**3, 60 * 1024**3, 70 * 1024**3)
+
+    plan = native.plan_space(rows, tmp_path, reserve_bytes=2 * 1024**3, limit=2)
+
+    assert plan.fix_count == 2
+    assert plan.need_bytes == 110 * 1024**3
+    assert plan.limited is True
+    assert "--limit" in plan.describe(tmp_path) or "前 N 部" in plan.describe(tmp_path)
+
+
+def test_plan_space_not_limited_when_limit_exceeds_files(monkeypatch, tmp_path):
+    monkeypatch.setattr(native, "_free_bytes", lambda p: 100 * 1024**3)
+    rows = _rows(10 * 1024**3)
+
+    plan = native.plan_space(rows, tmp_path, reserve_bytes=0, limit=5)
+
+    assert plan.limited is False, "limit 比文件数还大时不该标成被截断"
+    assert plan.need_bytes == 10 * 1024**3
+
+
+def test_space_plan_describe_states_gap(monkeypatch, tmp_path):
+    monkeypatch.setattr(native, "_free_bytes", lambda p: 5 * 1024**3)
+    text = native.plan_space(_rows(20 * 1024**3), tmp_path, reserve_bytes=2 * 1024**3).describe(tmp_path)
+    assert "缺 17.0GB" in text, text
+    assert "整批装不下" in text
+
+
+def test_run_refuses_to_start_when_space_is_short(monkeypatch, tmp_path, capsys):
+    """空间不够就不开跑：跑一半停批比事先说清楚难看得多。"""
+    monkeypatch.setattr(native, "audit_row", lambda p: native.AuditRow(
+        str(p), native.ACTION_FIX, "mkv", "pc/x/y/z", "P5", "", "容器", 20 * 1024**3))
+    monkeypatch.setattr(native, "_free_bytes", lambda p: 5 * 1024**3)
+    monkeypatch.setattr(native, "remux_native", lambda *a, **k: pytest.fail("空间不够时不该开始出片"))
+    src = tmp_path / "m.mkv"
+    src.write_bytes(b"x")
+
+    class Args:
+        paths = [src]
+        csv = None
+        out = tmp_path / "out"
+        suffix = "-dv"
+        force = False
+        dry_run = False
+        limit = 0
+        no_rpu_check = True
+        reserve = 2.0
+
+    code = native.run_from_args(Args(), fix=True)
+
+    assert code == 1
+    out = capsys.readouterr()
+    # 走 stdout：它是正常流程反馈，走 stderr 会因缓冲差异插到别处、输出顺序乱掉
+    assert "空间不足，不开跑" in out.out
+    assert not (tmp_path / "out").exists(), "空间不够时不该建产物目录"
+
+
+def test_run_proceeds_when_space_is_sufficient(monkeypatch, tmp_path):
+    monkeypatch.setattr(native, "audit_row", lambda p: native.AuditRow(
+        str(p), native.ACTION_FIX, "mkv", "pc/x/y/z", "P5", "", "容器", 1 * 1024**3))
+    monkeypatch.setattr(native, "_free_bytes", lambda p: 50 * 1024**3)
+    seen = {}
+
+    def fake_remux(src, dst, **kwargs):
+        seen["dst"] = dst
+        return native.NativeResult(src, dst, "fixed", detail="ok")
+
+    monkeypatch.setattr(native, "remux_native", fake_remux)
+    src = tmp_path / "m.mkv"
+    src.write_bytes(b"x")
+
+    class Args:
+        paths = [src]
+        csv = None
+        out = tmp_path / "out"
+        suffix = "-dv"
+        force = False
+        dry_run = False
+        limit = 0
+        no_rpu_check = True
+        reserve = 2.0
+
+    code = native.run_from_args(Args(), fix=True)
+
+    assert code == 0
+    assert seen["dst"] == tmp_path / "out" / "m-dv.mp4"
+
+
+# --------------------------------------------------------------------------- 断点续播
+
+
+def test_verdict_carries_duration_and_moov_position():
+    """判定里要带出片长与 moov 位置——续播就绪度要靠它们。"""
+    verdict = native.classify(source(), "dvcC", "dvh1", moov_front=True)
+    assert verdict.duration == 30.0
+    assert verdict.moov_front is True
+
+
+def test_moov_at_tail_reason_no_longer_claims_resume_is_impossible():
+    """2026-11-29 真机复核：本地文件 moov 在尾也能续播，措辞必须改掉。"""
+    verdict = native.classify(source(), "dvcC", "dvh1", moov_front=False)
+    joined = " ".join(verdict.reasons)
+    assert "moov 排在 mdat 之后" in joined
+    assert "网络渐进拉取" in joined
+    assert "断点续播不成立" not in joined, "旧结论已被真机实测推翻，不能再这么写"
+
+
+def _verdict(action=native.ACTION_OK, *, duration=1200.0, moov_front=True, reasons=()):
+    return native.NativeVerdict(
+        action,
+        reasons=tuple(reasons),
+        container="mov,mp4,m4a,3gp,3g2,mj2",
+        colour="tv/bt2020/smpte2084/bt2020nc",
+        dovi="DoviRecord",
+        signalling="dvh1+dvcC",
+        duration=duration,
+        moov_front=moov_front,
+    )
+
+
+def test_resume_check_ready_when_dv_signalling_conforms(monkeypatch):
+    monkeypatch.setattr(native, "inspect", lambda p: _verdict())
+    check = native.resume_check("/movie/x-dv.mp4")
+    assert check.ready is True
+    assert check.status == "可续播"
+    assert check.duration == 1200.0
+    assert check.moov_front is True
+
+
+def test_resume_check_not_ready_when_dv_signalling_fails(monkeypatch):
+    monkeypatch.setattr(native, "inspect", lambda p: _verdict(native.ACTION_FIX, reasons=("RPU 缺失",)))
+    check = native.resume_check("/movie/x.mp4")
+    assert check.ready is False
+    assert check.status == "不可续播"
+    assert "RPU 缺失" in check.notes[0]
+
+
+def test_resume_check_moov_at_tail_stays_ready_but_is_flagged(monkeypatch):
+    """本地文件 moov 在尾也能续播（真机实测），所以仍算就绪，但要提示起播/seek。"""
+    monkeypatch.setattr(native, "inspect", lambda p: _verdict(moov_front=False))
+    check = native.resume_check("/movie/x.mp4")
+    assert check.ready is True
+    assert any("网络渐进拉取" in note for note in check.notes)
+
+
+def test_resume_check_probe_error_is_not_ready(monkeypatch):
+    monkeypatch.setattr(native, "inspect", lambda p: native.NativeVerdict(native.ACTION_ERROR, ("探测失败：boom",)))
+    check = native.resume_check("/movie/x.mp4")
+    assert check.ready is False
+    assert "探测失败" in check.notes[0]
+
+
+def test_resume_report_prints_tv_rules_and_exit_code(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(native, "inspect", lambda p: _verdict())
+    src = tmp_path / "x.mp4"
+    src.write_bytes(b"x")
+
+    code = native.resume_report([src])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "可续播" in out
+    assert "HOME" in out, "必须把切后台才是触发条件这件事写出来"
+    assert "绝对路径" in out
+    assert "verify-resume-tv.sh" in out
+
+
+def test_resume_report_flags_not_ready(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(native, "inspect", lambda p: _verdict(native.ACTION_SKIP, reasons=("不是 DV 片源",)))
+    src = tmp_path / "x.mp4"
+    src.write_bytes(b"x")
+
+    assert native.resume_report([src]) == 1
+    assert "不可续播" in capsys.readouterr().out

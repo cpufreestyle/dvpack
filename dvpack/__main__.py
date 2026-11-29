@@ -233,6 +233,8 @@ def main(argv: list[str] | None = None) -> int:
     native.add_arguments(au)
     nv = sub.add_parser("native", help="电视原生播放器链路：批量重封装成单个 MP4（原片只读）")
     native.add_arguments(nv)
+    rs = sub.add_parser("resume", help="断点续播就绪度判定 + 电视端规则（只读，不动文件）")
+    rs.add_argument("paths", type=Path, nargs="+", help="产物文件或目录（目录会递归扫媒体文件）")
 
     dm = sub.add_parser("dvmeta", help="DV 动态元数据（RPU）诊断与 reshape")
     dm_sub = dm.add_subparsers(dest="dm_cmd", required=True)
@@ -264,6 +266,8 @@ def main(argv: list[str] | None = None) -> int:
             return native.run_from_args(args, fix=False)
         if args.cmd == "native":
             return native.run_from_args(args, fix=True)
+        if args.cmd == "resume":
+            return native.resume_report(args.paths)
         if args.cmd == "dvmeta":
             if args.dm_cmd == "scan":
                 return _dvmeta_scan(args.path)

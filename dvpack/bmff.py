@@ -214,6 +214,36 @@ def _scan_top_level(path: Path) -> tuple[tuple[str, int, int], ...]:
     return tuple(found)
 
 
+def top_level_layout(path: str | Path) -> tuple[tuple[str, int, int], ...]:
+    """顶层 box 的 (类型, 文件内偏移, 尺寸)。
+
+    对外暴露是因为「moov 在 mdat 之前还是之后」是续播能力的关键判据：
+    moov 是索引（时长、采样表、轨道信息），播放器必须先拿到它才能定位任意时间点。
+    moov 落在文件尾时，播放器得先把整片读完才能建索引——流媒体场景直接没法 seek，
+    「断点继续播」也就无从谈起。
+    """
+    return _scan_top_level(Path(path))
+
+
+def moov_is_front(path: str | Path) -> bool | None:
+    """moov 是否排在 mdat 之前（faststart 形态）。
+
+    返回 None = 判不出来（没有 moov / 没有 mdat / 根本不是 ISOBMFF），
+    调用方要区分「不满足」与「无从判断」，别把后者当成前者。
+    """
+    try:
+        tops = top_level_layout(path)
+    except OSError:
+        return None
+    moov = next((off for name, off, _ in tops if name == "moov"), None)
+    if moov is None:
+        return None
+    mdat = next((off for name, off, _ in tops if name == "mdat"), None)
+    if mdat is None:
+        return None
+    return moov < mdat
+
+
 def parse_file(path: str | Path, *, max_moov_bytes: int = 32 * 1024 * 1024) -> BmffReport:
     """定位 moov 并只读它，产出结构报告。fragmented 媒体段没有 moov，看 init 段。"""
     path = Path(path)
