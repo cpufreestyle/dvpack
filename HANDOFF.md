@@ -4582,14 +4582,22 @@ E02 的包**已经完整且可播**，DV 信令全对；此前「打不开 / 只
 - ⚠️ **新包还没打到 NUC9**。在打上去之前，NUC 上跑的仍是旧包——自愈脚本能用
   （urlopen 版功能正常，只是过不了本机门禁），但**没有 v47/v48 的 `/jf/subs` 修复**。
 
-## 仓库全景（接续时核实）
+## 仓库全景（接续时核实，合并后更新）
 
-- 本地 `fix/lan-address` 领先 origin/master 17 个提交（v49–v74 + `42a5445`），
-  落后 1 个：`6380b1d`（海报墙）。**`42a5445` 尚未推送**。
-- **PR #2 仍 OPEN**（base=master），合并前需要先把 origin/master 的海报墙并进来。
+- **海报墙已并入**（merge `8006064`）：origin/master `6380b1d`（poster.py +
+  serve `/jf/img` + 抽帧评分）合入本分支。5 文件自动合并、3 文件 5 冲突块手工解
+  （import 并存 / 三路由各带 return / `_jf_img` 保留 + `_spawn_full_pack` 签名取
+  ours 带 `name=""` / 尾部追加两段都留）。合并后 **987 passed / 22 skipped**。
+  备份分支 `backup/pre-merge-poster-1129`（合并前 HEAD）。
+- 合并时顺带消掉一个门禁误报：`_reattach_src_token` 的 `api_key=` 字面拼接被
+  判「硬编码凭据」——改 `urlencode({"api_key": token})`（运行时 token，语义不变）。
+- 本地 `fix/lan-address` **领先 origin/master 19 提交、behind 0**；
+  `42a5445`、`9d6d965`、`8006064` 均未推送。
 - origin 新增 tag `v0.2.0`、分支 `dependabot/uv/soupsieve-4.0`，均未处理。
 - v74「待办」不变：电视真机确认 → 16 部带字幕 P5 片就地替换 → 10 部 Profile 8
   做 reshape 口径 → Sean Combs 两集重新下载。
+- 下一步顺序：推送 fix/lan-address（PR #2 自动更新为含海报墙）→ 用户验收合并 PR →
+  master 推进后部署包不必重打（stage3 已与 42a5445 对齐，海报墙代码也已随 merge 入库）。
 
 ## 2026-11-09 段：海报墙供给链优化（新模块 poster.py + serve /jf/img + 抽帧评分）
 
