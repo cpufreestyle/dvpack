@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 from dvpack import serve as serve_module
 from dvpack.playlist import Variant, write_master_playlist
+from dvpack.tools import FFMPEG
 from dvpack.serve import (
     FULL,
     PARTIAL,
@@ -561,3 +562,249 @@ class TestWindowsCompat:
         monkeypatch.setattr(serve_module, "_pid_alive_nt", lambda pid: pid == 4242)
         assert serve_module._pid_alive(4242) is True
         assert serve_module._pid_alive(os.getpid()) is False
+
+
+# ── /jf/img：主海报墙卡尺寸代理 ────────────────────────────────────────
+# 现场账（2026-11-09 审计，68 部）：65 部有 Primary 海报，77 个 poster.jpg
+# 共 17.1MB 全是 2000x3000 原图；墙卡在 4K 面板上只 400~600px 宽。这个
+# 端点按 600x900 q88 向 Jellyfin 要缩放图并落盘，一墙从 ~17MB 降到 ~5MB。
+_IMG_SRC = "http://192.168.1.68:8096/Videos/534f/stream.mkv?static=true&api_key=secret"
+_IMG_ID = "534f99a1b2c3d4e5f60718293a4b5c6d"
+_IMG_BODY = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01scaled-poster-bytes"
+
+
+@pytest.fixture
+def imgsite(tmp_path: Path, monkeypatch):
+    """带 _posters 缓存目录的服务根；上游抓取被打桩并记录请求过的 URL。"""
+    root = tmp_path / "public"
+    root.mkdir()
+    (root / "master.m3u8").write_bytes(b"#EXTM3U\n")
+    (root / "_posters").mkdir()
+    seen: list[str] = []
+
+    def fake_fetch(url: str):
+        seen.append(url)
+        return 200, _IMG_BODY
+
+    monkeypatch.setattr(serve_module, "_fetch_img", fake_fetch)
+    httpd = serve(root, 0)
+    httpd.daemon_threads = True
+    thread = _serve_in_thread(httpd)
+    try:
+        yield httpd.server_address[1], root, seen
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def test_img_proxies_scaled_poster_and_caches_it(imgsite):
+    port, root, seen = imgsite
+    resp, body = _get(port, "/jf/img?id=%s&src=%s" % (_IMG_ID, _IMG_SRC))
+    assert resp.status == 200
+    assert resp.getheader("Content-Type") == "image/jpeg"
+    assert resp.getheader("Cache-Control") == "max-age=3600"
+    assert body == _IMG_BODY
+    cached = root / "_posters" / "img" / (_IMG_ID + "_600w_q88.jpg")
+    assert cached.read_bytes() == _IMG_BODY
+    assert not list((root / "_posters" / "img").glob("*.tmp"))
+    assert len(seen) == 1
+
+
+def test_img_upstream_url_carries_scale_params_and_token(imgsite):
+    port, _, seen = imgsite
+    _get(port, "/jf/img?id=%s&src=%s" % (_IMG_ID, _IMG_SRC))
+    url = seen[0]
+    assert url.startswith("http://192.168.1.68:8096/Items/%s/Images/Primary?" % _IMG_ID)
+    assert "width=600" in url
+    assert "quality=88" in url and "format=jpeg" in url
+    assert "api_key=secret" in url  # 授权从 src 继承，不另存
+    # 默认不裁：保宽高比，画面与今天完全一致只是变小
+    assert "height=" not in url and "fillWidth" not in url
+
+
+def test_img_accepts_percent_encoded_src(imgsite):
+    """规范写法：src 百分号编码后当参数值，api_key 躺在 src 自己的查询串里。"""
+    from urllib.parse import quote
+
+    port, _, seen = imgsite
+    resp, body = _get(port, "/jf/img?id=%s&src=%s" % (_IMG_ID, quote(_IMG_SRC, safe="")))
+    assert resp.status == 200 and body == _IMG_BODY
+    assert "api_key=secret" in seen[0]
+
+
+def test_img_second_request_is_served_from_cache(imgsite):
+    port, _, seen = imgsite
+    _get(port, "/jf/img?id=%s&src=%s" % (_IMG_ID, _IMG_SRC))
+    resp, body = _get(port, "/jf/img?id=%s&src=%s" % (_IMG_ID, _IMG_SRC))
+    assert resp.status == 200 and body == _IMG_BODY
+    assert len(seen) == 1  # 第二趟不再打上游
+
+
+def test_img_custom_size_gets_its_own_cache_file(imgsite):
+    port, root, seen = imgsite
+    resp, _ = _get(port, "/jf/img?id=%s&src=%s&w=320&h=480&q=70" % (_IMG_ID, _IMG_SRC))
+    assert resp.status == 200
+    assert (root / "_posters" / "img" / (_IMG_ID + "_320x480_q70.jpg")).is_file()
+    assert not (root / "_posters" / "img" / (_IMG_ID + "_600w_q88.jpg")).exists()
+    assert "width=320" in seen[0] and "height=480" in seen[0] and "quality=70" in seen[0]
+
+
+def test_img_width_only_request_skips_the_height_param(imgsite):
+    """只传 w：Jellyfin 等比缩放不裁，缓存文件名也不带高度。"""
+    port, root, seen = imgsite
+    resp, _ = _get(port, "/jf/img?id=%s&src=%s&w=1920" % (_IMG_ID, _IMG_SRC))
+    assert resp.status == 200
+    assert (root / "_posters" / "img" / (_IMG_ID + "_1920w_q88.jpg")).is_file()
+    assert "width=1920" in seen[0] and "height=" not in seen[0]
+
+
+def test_img_upstream_404_is_transparent(imgsite, monkeypatch):
+    """Jellyfin 侧没有 Primary 图：透传 404，客户端据此回落 /jf/poster。"""
+    port, _, _ = imgsite
+    monkeypatch.setattr(serve_module, "_fetch_img", lambda url: (404, b"nope"))
+    resp, _ = _get(port, "/jf/img?id=%s&src=%s" % (_IMG_ID, _IMG_SRC))
+    assert resp.status == 404
+
+
+def test_img_upstream_5xx_becomes_502(imgsite, monkeypatch):
+    port, _, _ = imgsite
+    monkeypatch.setattr(serve_module, "_fetch_img", lambda url: (500, b"boom"))
+    resp, _ = _get(port, "/jf/img?id=%s&src=%s" % (_IMG_ID, _IMG_SRC))
+    assert resp.status == 502
+
+
+def test_img_upstream_exception_becomes_502(imgsite, monkeypatch):
+    port, _, _ = imgsite
+
+    def boom(url):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(serve_module, "_fetch_img", boom)
+    resp, _ = _get(port, "/jf/img?id=%s&src=%s" % (_IMG_ID, _IMG_SRC))
+    assert resp.status == 502
+
+
+def test_img_oversized_payload_is_refused(imgsite, monkeypatch):
+    """缩放过的海报不可能有几 MB：上游多半回了原图或错误页，不落盘。"""
+    port, root, _ = imgsite
+    monkeypatch.setattr(serve_module, "_fetch_img",
+                        lambda url: (200, b"x" * (9 << 20)))
+    resp, _ = _get(port, "/jf/img?id=%s&src=%s" % (_IMG_ID, _IMG_SRC))
+    assert resp.status == 502
+    assert list((root / "_posters" / "img").glob(_IMG_ID + "_*")) == []
+
+
+@pytest.mark.parametrize("bad", ["", "..", "...", "a/../b", "x" * 65])
+def test_img_rejects_bad_id(imgsite, bad):
+    port, _, _ = imgsite
+    resp, _ = _get(port, "/jf/img?id=%s&src=%s" % (bad, _IMG_SRC))
+    assert resp.status == 400
+
+
+def test_img_rejects_public_src(imgsite):
+    """src 必须落在私网：公开地址会把图代理变成开放中继。"""
+    port, _, _ = imgsite
+    resp, _ = _get(port, "/jf/img?id=%s&src=%s" % (
+        _IMG_ID, "http://8.8.8.8:8096/Videos/534f/stream.mkv?api_key=t"))
+    assert resp.status == 400
+
+
+def test_img_rejects_src_without_token(imgsite):
+    port, _, _ = imgsite
+    resp, _ = _get(port, "/jf/img?id=%s&src=%s" % (
+        _IMG_ID, "http://192.168.1.68:8096/Videos/534f/stream.mkv?static=true"))
+    assert resp.status == 400
+
+
+@pytest.mark.parametrize("qs", ["w=32", "w=99999", "h=32", "q=5", "w=abc"])
+def test_img_rejects_bad_size(imgsite, qs):
+    port, _, _ = imgsite
+    resp, _ = _get(port, "/jf/img?id=%s&src=%s&%s" % (_IMG_ID, _IMG_SRC, qs))
+    assert resp.status == 400
+
+
+def test_purge_also_removes_scaled_img_cache(jfsite):
+    """App 删片要「本地彻底删除」：缩放墙卡不该在片删掉后继续占盘。"""
+    port, victim, _ = jfsite
+    img_dir = victim.parent.parent / "_posters" / "img"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    mine = img_dir / (victim.name + "_600w_q88.jpg")
+    other = img_dir / ("ff951e2e8ce84efcf5a7bcb7de918d8f_600w_q88.jpg")
+    mine.write_bytes(b"x" * 2048)
+    other.write_bytes(b"x" * 2048)
+    resp, body = _get(port, "/jf/purge?id=%s" % victim.name)
+    assert resp.status == 200
+    assert not mine.exists()
+    assert other.is_file()  # 只删指定的那一部
+
+
+# ── _make_poster：signalstats 评分选帧（真 ffmpeg） ────────────────────
+needs_ffmpeg = pytest.mark.skipif(not FFMPEG.exists(), reason="缺 bundled ffmpeg")
+
+
+def _gen_video(path, *, lavfi: str) -> None:
+    subprocess.run([
+        str(FFMPEG), "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", lavfi,
+        "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "35",
+        str(path),
+    ], check=True, capture_output=True)
+
+
+@needs_ffmpeg
+class TestMakePoster:
+    def test_rich_video_yields_a_jpeg(self, tmp_path: Path):
+        src = tmp_path / "rich.mp4"
+        _gen_video(src, lavfi="testsrc2=size=320x240:rate=10:duration=40")
+        dest = tmp_path / "_posters" / "p1.jpg"
+        serve_module._make_poster(str(src), dest)
+        assert dest.is_file()
+        assert dest.read_bytes()[:3] == b"\xff\xd8\xff"
+        assert dest.stat().st_size > 1000
+
+    def test_no_temp_files_left_behind(self, tmp_path: Path):
+        src = tmp_path / "rich.mp4"
+        _gen_video(src, lavfi="testsrc2=size=320x240:rate=10:duration=40")
+        dest = tmp_path / "_posters" / "p1.jpg"
+        serve_module._make_poster(str(src), dest)
+        leftovers = [p.name for p in dest.parent.iterdir() if p != dest]
+        assert leftovers == []
+
+    def test_short_video_gets_first_frame(self, tmp_path: Path):
+        """现场 iw3 只 2s：老代码 seek 固定 2.0s 正好 EOF，一帧不产。"""
+        src = tmp_path / "tiny.mp4"
+        _gen_video(src, lavfi="testsrc2=size=160x120:rate=5:duration=2")
+        dest = tmp_path / "_posters" / "iw3.jpg"
+        serve_module._make_poster(str(src), dest)
+        assert dest.is_file() and dest.stat().st_size > 0
+
+    def test_all_black_video_still_falls_back_to_a_frame(self, tmp_path: Path):
+        """每帧全同的纯色片没有「更好的一帧」：最后一候选无条件保底。"""
+        src = tmp_path / "black.mp4"
+        _gen_video(src, lavfi="color=black:s=64x48:r=5:duration=40")
+        dest = tmp_path / "_posters" / "black.jpg"
+        serve_module._make_poster(str(src), dest)
+        assert dest.is_file() and dest.stat().st_size > 0
+
+    def test_pure_color_video_is_not_mistaken_for_a_good_frame(self, tmp_path: Path):
+        """纯色帧必须过不了评分：这正是老体积判据放过的台标/死板帧。"""
+        from dvpack.poster import frame_score, parse_signalstats
+
+        src = tmp_path / "color.mp4"
+        _gen_video(src, lavfi="color=red:s=64x48:r=5:duration=40")
+        dest = tmp_path / "_posters" / "red.jpg"
+        serve_module._make_poster(str(src), dest)
+        assert dest.is_file()  # 保底照出
+        proc = subprocess.run([
+            str(FFMPEG), "-hide_banner", "-loglevel", "info", "-y",
+            "-ss", "1.0", "-i", str(src), "-map", "0:v:0", "-frames:v", "1",
+            "-vf", "signalstats,metadata=print", "-f", "null", "-",
+        ], capture_output=True, text=True)
+        stats = parse_signalstats(proc.stderr)
+        assert frame_score(stats) < 0.0
+
+    def test_dead_source_raises(self, tmp_path: Path):
+        dest = tmp_path / "_posters" / "dead.jpg"
+        with pytest.raises(RuntimeError):
+            serve_module._make_poster(str(tmp_path / "missing.mp4"), dest)

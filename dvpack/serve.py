@@ -31,6 +31,19 @@ from urllib.parse import parse_qs, urlsplit
 
 from .jfpack import JfPackError, pack_source
 from .p5 import ResignError
+from .poster import (
+    DEFAULT_IMG_Q,
+    DEFAULT_IMG_W,
+    GOOD_ENOUGH,
+    IMG_CACHE_SUBDIR,
+    IMG_MAX_BYTES,
+    frame_candidates,
+    frame_score,
+    img_cache_path,
+    img_size_params,
+    parse_signalstats,
+    resized_image_url,
+)
 from .probe import NotProbeable
 from .remux import FFMPEG, VIDEO_AUDIO_MAPS, VIDEO_ONLY_MAPS, RemuxError
 from .tools import require, robust_rmtree
@@ -56,6 +69,12 @@ JFPURGE_PATH = "/jf/purge"
 # 片源抽一帧兜底，落 _posters/<id>.jpg。电视侧 posterURL 取不到 tag 时
 # 回落这个端点；首请求后台抽帧先回 404，下次进片库页海报即在。
 JFPOSTER_PATH = "/jf/poster"
+# /jf/img：Jellyfin 主海报的墙卡尺寸代理。全库 65 部有 Primary 海报共
+# 14.7MB（46 张 16:9 剧照 + 9 张 2:3 海报），电视墙卡在 4K 面板上只
+# 400~600px 宽——原图九成字节被客户端当场缩掉。这个端点按 600 宽 q88 向
+# Jellyfin 要缩放图，落 _posters/img/<id>_600w_q88.jpg，一墙从 14.7MB 降到
+# ~3.1MB（实测省 79%）；上游 404（无 Primary 图）透传，客户端回落 /jf/poster。
+JFIMG_PATH = "/jf/img"
 ID_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 SECONDS_LIMITS = (1.0, 600.0)
 # True = first pack a short segment so the TV starts instantly, then
@@ -366,6 +385,56 @@ _POSTER_INFLIGHT: set[str] = set()
 _POSTER_GUARD = threading.Lock()
 _POSTER_BAD: dict[str, float] = {}
 _POSTER_BAD_TTL = 900.0
+_IMG_FETCH_SEM = threading.BoundedSemaphore(4)
+_IMG_FETCH_TIMEOUT = 30.0
+
+
+def _fetch_img(url: str) -> tuple[int, bytes]:
+    """GET 一张上游图，返回 (状态码, 正文)；HTTPError 也走返回值不抛。
+
+    走 ffmpeg_visible_source 换出来的可达地址：macOS 上 serve 进程读局域网
+    要经回环中继（TCC，与打包/抽帧同一套道理），Windows 直连。404 由调用方
+    原样透传（= Jellyfin 侧没有 Primary 图，客户端该回落 /jf/poster），其余
+    状态码交调用方判 502。
+    """
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    from .relay import ffmpeg_visible_source
+
+    req = Request(ffmpeg_visible_source(url), headers={"Accept": "image/*"})
+    try:
+        with urlopen(req, timeout=_IMG_FETCH_TIMEOUT) as resp:
+            return resp.status, resp.read()
+    except HTTPError as exc:
+        try:
+            body = exc.read()
+        except Exception:
+            body = b""
+        return exc.code, body
+
+
+def _reattach_src_token(src: str, query: dict) -> str:
+    """src 里缺 api_key 而请求顶层有时，把它补回 src 自己的查询串。
+
+    两种客户端写法都要放行：规范做法是把 src 百分号编码后当参数值，此时
+    api_key 安安稳稳躺在 src 的查询串里；而 dvplay 这类直接把 JF 全 URL
+    插值进查询串的写法，src 自带的 & 会被 parse_qs 切成顶层参数，api_key
+    就漏到了外面。漏了它 /jf/img 就取不到图（401），而客户端只会看到一面
+    没有海报的墙。
+    """
+    if not src:
+        return src
+    from urllib.parse import quote
+
+    parts = urlsplit(src)
+    if parse_qs(parts.query, keep_blank_values=True).get("api_key"):
+        return src
+    token = (query.get("api_key") or [""])[0]
+    if not token:
+        return src
+    sep = "&" if parts.query else ""
+    return src + sep + "api_key=" + quote(token, safe="")
 
 
 def _poster_bad_recent(item_id: str) -> bool:
@@ -384,11 +453,64 @@ def _poster_bad_recent(item_id: str) -> bool:
         return True
 
 
-def _make_poster(src: str, dest: Path) -> None:
-    """从片源 seek 到 12% 处抽一帧当海报（避开片头黑场/台标）。
+def _grab_poster_frame(fetch: str, ts: float, tmp: Path) -> tuple[str | None, dict[str, float]]:
+    """seek 到 ts 抽一帧 600x900 落 tmp，并用 signalstats 量这一帧的画质。
 
-    落盘 tmp + os.replace 原子替换；首帧过黑（JPEG 体积异常小）时换 35%
-    处再抽一次——占位图也比一片死黑的 poster 强。
+    返回 (失败原因, signalstats 统计值)，失败原因为 None 即成功。抽帧与量
+    测一趟完成：filter 链 signalstats,metadata=print 把统计值写进 stderr，
+    parse_signalstats 只认带 lavfi.signalstats. 前缀的行，banner 与 frame=
+    进度行一概不进评分。loglevel 必须是 info——metadata=print 打的就是
+    info 级，压成 error 会把统计行连帧一起吞掉。
+    """
+    argv = [
+        str(require(FFMPEG)),
+        "-hide_banner",
+        "-loglevel",
+        "info",
+        "-y",
+        "-ss",
+        f"{ts:.3f}",
+        "-i",
+        fetch,
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        "1",
+        "-vf",
+        # 600x900：兜底图是从帧里裁出来的方图，与 /jf/img 传 h=900 时的
+        # 代理图同一把尺——墙要统一 2:3 卡片时两种来源才是同一个清晰度档
+        # （/jf/img 默认不裁，见 poster 模块 docstring 的实测对比）。
+        "signalstats,metadata=print,"
+        "scale=600:900:force_original_aspect_ratio=increase,crop=600:900",
+        # 片源是 limited-range（tv range）YUV 时 mjpeg 编码器直接拒收：
+        # 「Non full-range YUV is non-standard」rc=-22。显式翻成 full-range
+        # yuvj420p，海报才落得下来（2026-10-04 纽伦堡/Sean.Combs 现场）。
+        "-pix_fmt",
+        "yuvj420p",
+        "-q:v",
+        "4",
+        "-f",
+        "image2",
+        str(tmp),
+    ]
+    proc = subprocess.run(argv, capture_output=True, text=True)
+    if proc.returncode != 0 or not tmp.exists():
+        detail = (proc.stderr or "").strip().splitlines()
+        return (detail[-1][:160] if detail else f"rc={proc.returncode}"), {}
+    return None, parse_signalstats(proc.stderr or "")
+
+
+def _make_poster(src: str, dest: Path) -> None:
+    """从片源抽一帧当海报：按片长给多点位候选，signalstats 评分选最优帧。
+
+    老代码只抽 12%（35% 兜底）且判据是「JPEG >= 4000B 就算不黑」——台标帧
+    有字形，体积照样过线，墙上顶着一张死板的台标图。现在按 poster.
+    frame_candidates 给 5 个候选点，逐帧用 signalstats 量 YAVG/YMIN/YMAX/
+    SATAVG 评分（poster.frame_score）：死黑、死白、纯平帧出局，中间调 +
+    动态范围 + 彩度高的帧胜出。够好（>= GOOD_ENOUGH）即提前收工——通常
+    第一个候选点就命中，不比老代码多花一趟 seek。统计值量不到时退回老体积
+    判据；最后一候选无条件保底（iw3 那种每帧全同的短片没有"更好的一帧"，
+    有图总比抽不出来强，与老代码一致）。
     """
     from .relay import ffmpeg_visible_source
     from .probe import ffprobe_json, parse_probe_json
@@ -401,51 +523,38 @@ def _make_poster(src: str, dest: Path) -> None:
         duration = 0.0
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.parent / (dest.name + ".tmp")
+    best = dest.parent / (dest.name + ".best")
+    candidates = frame_candidates(duration)
+    best_score: float | None = None
     last_error = ""
-    if duration > 30:
-        # 长片：12%（避片头黑场/台标）起抽，过黑再退 35%/50%
-        candidates = [duration * 0.12, duration * 0.35 if duration > 60 else duration * 0.5]
-    else:
-        # 短片（现场 iw3 只 2s）：老代码 seek 到固定 2.0s 正好 EOF，
-        # ffmpeg rc=0 但一帧不产，海报永远抽不出来。直接抽第 0 帧。
-        candidates = [0.0, 0.0]
     for ts in candidates:
-        argv = [
-            str(require(FFMPEG)),
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-ss",
-            f"{ts:.3f}",
-            "-i",
-            fetch,
-            "-map",
-            "0:v:0",
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=400:600:force_original_aspect_ratio=increase,crop=400:600",
-            # 片源是 limited-range（tv range）YUV 时 mjpeg 编码器直接拒收：
-            # 「Non full-range YUV is non-standard」rc=-22。显式翻成 full-range
-            # yuvj420p，海报才落得下来（2026-10-04 纽伦堡/Sean.Combs 现场）。
-            "-pix_fmt",
-            "yuvj420p",
-            "-q:v",
-            "4",
-            "-f",
-            "image2",
-            str(tmp),
-        ]
-        proc = subprocess.run(argv, capture_output=True, text=True)
-        if proc.returncode != 0 or not tmp.exists():
-            last_error = proc.stderr.strip() or f"rc={proc.returncode}"
+        is_last = ts == candidates[-1]
+        error, stats = _grab_poster_frame(fetch, ts, tmp)
+        if error:
+            last_error = error
+            tmp.unlink(missing_ok=True)
             continue
-        if tmp.stat().st_size >= 4000 or ts == candidates[-1]:
-            os.replace(tmp, dest)
-            return
-        last_error = f"帧过黑（{tmp.stat().st_size}B）"
-        tmp.unlink(missing_ok=True)
+        if stats and {"YAVG", "YMIN", "YMAX"} <= stats.keys():
+            score = frame_score(stats)
+        elif tmp.stat().st_size >= 4000:
+            # 统计值量不到（filter 被裁/上游只有音频流）：退回老体积判据，
+            # 给中等分继续找更好的，不当场收。
+            score = 50.0
+        else:
+            score = -1.0
+        if is_last and score < 0.0:
+            score = 0.0
+        if score >= 0.0 and (best_score is None or score > best_score):
+            best.unlink(missing_ok=True)
+            os.replace(tmp, best)
+            best_score = score
+        else:
+            tmp.unlink(missing_ok=True)
+        if best_score is not None and best_score >= GOOD_ENOUGH:
+            break
+    if best_score is not None:
+        os.replace(best, dest)
+        return
     raise RuntimeError(f"海报抽帧失败：{last_error or '未知错误'}")
 
 
@@ -724,6 +833,9 @@ class HlsRequestHandler(SimpleHTTPRequestHandler):
             return
         if path == JFPOSTER_PATH:
             self._jf_poster()
+            return
+        if path == JFIMG_PATH:
+            self._jf_img()
             return
         if path == JFPURGE_PATH:
             self._jf_purge()
@@ -1007,6 +1119,11 @@ class HlsRequestHandler(SimpleHTTPRequestHandler):
             poster = Path(self.directory) / "_posters" / (item_id + ".jpg")
             if poster.exists():
                 poster.unlink(missing_ok=True)
+            # 墙卡缩放缓存一起删：同名不同尺寸一删一片。item_id 已过
+            # ID_PATTERN（无 glob 元字符），glob 爬不出去。
+            img_dir = Path(self.directory) / "_posters" / IMG_CACHE_SUBDIR
+            for cached in img_dir.glob(item_id + "_*.jpg"):
+                cached.unlink(missing_ok=True)
         finally:
             lock.release()
         print("[serve] purge %s：释放 %.2fGB（existed=%s）" % (item_id, freed / 2**30, existed), flush=True)
@@ -1082,7 +1199,9 @@ class HlsRequestHandler(SimpleHTTPRequestHandler):
                 _POSTER_INFLIGHT.discard(item_id)
 
     def _send_poster(self, dest: Path) -> None:
-        data = dest.read_bytes()
+        self._send_image(dest.read_bytes())
+
+    def _send_image(self, data: bytes) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "image/jpeg")
         self.send_header("Content-Length", str(len(data)))
@@ -1091,6 +1210,85 @@ class HlsRequestHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
+
+    def _jf_img(self) -> None:
+        """主海报墙卡代理：GET /jf/img?id=<itemId>&src=<片源URL>[&w=&h=&q=]。
+
+        65 部在 Jellyfin 侧有 Primary 海报共 14.7MB，而墙卡在 4K 面板上
+        只 400~600px 宽——原图九成字节被客户端当场缩掉。这里按 600 宽 q88
+        向 Jellyfin 要缩放图，落 _posters/img/<id>_600w_q88.jpg，一墙从
+        14.7MB 降到 ~3.1MB（三种缩放语义的实测对比见 poster 模块 docstring）。
+
+        尺寸/质量由 dvplay 给：不传走默认档（600 宽、不裁、保宽高比，画面
+        与今天完全一致只是变小）；要统一 2:3 方卡就传 h，Jellyfin 会裁好
+        600x900；全屏背景图传大一点的 w/h。授权沿用 src 里的 api_key——
+        token 是会过期的秘密，不另存、不落盘。上游 404（无 Primary 图）
+        原样透传，客户端据此回落 /jf/poster 抽帧兜底。
+        """
+        query = parse_qs(urlsplit(self.path).query)
+        item_id = (query.get("id") or [""])[0]
+        src = _reattach_src_token((query.get("src") or [""])[0], query)
+        if not ID_PATTERN.fullmatch(item_id) or item_id.strip(".") == "":
+            self.send_error(400, "bad id")
+            return
+        if not _valid_pack_src(src):
+            self.send_error(400, "bad src")
+            return
+        try:
+            width, height, quality = img_size_params(
+                (query.get("w") or [DEFAULT_IMG_W])[0],
+                (query.get("h") or [None])[0],
+                (query.get("q") or [DEFAULT_IMG_Q])[0],
+            )
+        except ValueError:
+            self.send_error(400, "bad size")
+            return
+        posters = Path(self.directory) / "_posters"
+        try:
+            dest = img_cache_path(posters, item_id, width, height, quality)
+            # 与 _jf_purge 同一道防越界：resolve 后必须仍停在 _posters 一级。
+            dest.resolve().relative_to(posters.resolve())
+        except ValueError:
+            self.send_error(400, "bad id")
+            return
+        if dest.exists():
+            self._send_poster(dest)
+            return
+        try:
+            upstream = resized_image_url(item_id, src, width, height, quality)
+        except ValueError:
+            self.send_error(400, "bad src")
+            return
+        try:
+            with _IMG_FETCH_SEM:
+                status, data = _fetch_img(upstream)
+        except Exception as exc:
+            print(f"[serve] /jf/img 上游取图失败 {item_id}："
+                  f"{exc.__class__.__name__}: {exc}", flush=True)
+            self.send_error(502, "upstream failed")
+            return
+        if status in (400, 404):
+            # Jellyfin 侧没有 Primary 图。实测：条目不存在或无 Primary 图时
+            # 这个端点回的是 400（不是 404），两种都当"没有主图"处理——回 404
+            # 让客户端回落 /jf/poster 抽帧兜底，而不是看见一张破图。
+            self.send_error(404, "no primary image")
+            return
+        if status != 200 or not data:
+            self.send_error(502, "upstream status %d" % status)
+            return
+        if len(data) > IMG_MAX_BYTES:
+            # 缩放过的海报不可能这么大：上游多半回了原图或错误页，不落盘。
+            self.send_error(502, "upstream image too large")
+            return
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.parent / (dest.name + ".tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, dest)
+        except OSError as exc:
+            # 落盘失败（磁盘满/权限）不该让整面墙看不了图：内存里这份照发。
+            print(f"[serve] /jf/img 缓存落盘失败 {item_id}：{exc}", flush=True)
+        self._send_image(data)
 
     def _spawn_full_pack(self, src: str, item_id: str, maps: tuple[str, ...]) -> None:
         """后台补全片：首包只打了 FAST_PACK_SECONDS 秒，这里接着打完整片。
