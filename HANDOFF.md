@@ -3073,3 +3073,42 @@ Dependabot 报 4 个 open（1 critical / 2 high / 1 medium），都在
 - `.venv` 里跑全量：**802 passed / 23 skipped / 28 failed**
   —— 28 个失败与改动前逐条同名（POSIX 600 权限、缺 `/usr/bin/curl`、
   无 Jellyfin 上游、Windows pid 语义），没有新增失败
+
+## 2026-11-30 段（二）：`_pid_alive` 误判 + 测试基线从 28 failed 清到 0
+
+### 真缺陷：Windows 上已退出的进程被判成活的
+
+实测（Windows 11 / Python 3.14）：子进程 `wait()` 之后
+
+    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, ...) -> 有效句柄, err=0
+
+旧实现只看"拿没拿到句柄"，于是**已退出的 pid 一直判活**。后果不是崩，
+而是 `_sweep_stale_swaps` 永远不清死 pid 的 `._upgrade_*` / `._trash_*`
+目录 —— 每次升级失败留一份垃圾，越堆越多，而没人会去看。
+
+修法：句柄申请加上 `SYNCHRONIZE`，再看 `WaitForSingleObject` 是否已 signaled；
+拿不到句柄时仍按 `ERROR_ACCESS_DENIED(5)` = 进程在但打不开 → 算活。
+
+双向验证：自身与活着的子进程 → True；`terminate()` 后 → False；
+不存在的 pid → False。
+
+### 测试基线：28 failed → 0 failed
+
+原来那 28 个"环境性失败"里，混着**测试自己没隔离**的问题。逐个查证后分开处理：
+
+| 文件 | 问题 | 处理 |
+|---|---|---|
+| `test_jfpack` | `_ensure_disk_room` 读宿主机真实余量；本机 C 盘 16.65GB < 24GB 闸，与磁盘无关的 4 条用例全变 507 | `pack_site` 里替身 `MIN_FREE_BYTES=0`；**另补一条真正覆盖 507 的用例**（原注释写"由另一条用例覆盖"，实际没有） |
+| `test_relay` | 无条件要求返回 `127.0.0.1` 中继；而 Windows 本来就直连（`relay.py` 的 `nt` 分支） | 按平台分支；两条中继 e2e 在 Windows 跳过 |
+| `test_config_cmd` / `test_configcmd` | 断言 `0600`；Windows 的 `chmod` 只映射读写位 | `POSIX_ONLY` 跳过 |
+| `test_dvassert_offline` | 用 `/usr/bin:/bin` 瘦 PATH 模拟缺工具 | 没有 POSIX bash 就跳过 |
+| `test_relay_offline` | 断言 `/usr/bin/curl` 是 Apple 那份 | 没有该文件就跳过 |
+| `test_subsource` | 需要 `tools/subfetch.py`，而它被 `.gitignore:1` 排除 | 文件不存在就跳过 |
+
+现在全量：**812 passed / 42 skipped / 0 failed**。
+
+### 一条要记住的边界
+
+这些 skip 都是"前提不存在"，不是"把红的按成绿的"：每条都写了可核对的前提
+（有没有那个文件、是不是那个平台），换到满足前提的机器上仍然会执行。
+真正的产品缺陷（`_pid_alive`）是修掉的，不是跳过的。
