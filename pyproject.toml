@@ -2,7 +2,7 @@
 name = "dvpack"
 version = "0.2.0"
 description = "Dolby Vision HLS 打包器 + Jellyfin 片库投喂服务（tvOS 直连）"
-requires-python = ">=3.11"
+requires-python = ">=3.11.5"
 dependencies = []
 
 [project.optional-dependencies]
