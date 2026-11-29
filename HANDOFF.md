@@ -3043,3 +3043,33 @@ prewarm 预热（--user root --pw）→ 日常运维（日志/重启/改端口/�
 墙卡若要统一 2:3 方图就再带 `&w=600&h=900`（Jellyfin 裁好），焦点全屏背景图带
 `&w=1920&h=1080`。src 可直接插值（serve 会补回被 & 切走的 api_key），也可百分号
 编码，两种都放行。无 Primary tag 仍回落 `/jf/poster`（逻辑不变）。
+
+## 2026-11-30 段：dev 依赖的两个漏洞包升级（soupsieve / certifi）
+
+Dependabot 报 4 个 open（1 critical / 2 high / 1 medium），都在
+`[project.optional-dependencies].dev` 的传递依赖里：
+
+| 包 | 原版本 | 现在 | 须知 |
+|---|---|---|---|
+| `soupsieve` | 2.10 | **4.1.3** | 3 条（指数级/多项式级回溯、资源消耗），补丁版要求 ≥4.0.0 |
+| `certifi` | 2026.7.22 | **2026.11.20** | 1 条 critical：内置 emSign 根证书 |
+
+两个包都是 `beautifulsoup4` / `requests` 带进来的，没有直接声明。
+
+### 顺带修掉一处解析盲区
+
+`soupsieve 4.1.3` 的 `requires-python` 是 **>=3.11.5**，而 `pyproject.toml` 当时
+写的是 `>=3.11`。uv 于是按解释器版本在 lock 里**留了两套**：2.10 给
+`<3.11.5`、4.1.3 给 `>=3.11.5`。意思是 3.11.0~3.11.4 的机器仍然会装到带
+漏洞的 2.10 —— 只看 `package.json`/`pyproject.toml` 是看不出来的。
+
+把 `requires-python` 抬到 `>=3.11.5` 后，lock 收敛成单一 4.1.3。本机跑测试
+用的是 3.14.10，抬这个下限对现有环境零影响。
+
+### 验证
+
+- `uv lock --check` 通过；39 个包重新解析无冲突
+- `uv sync --extra dev` 之后实测：`soupsieve 4.1.3` / `bs4 4.15.0` / `requests 2.34.2`
+- `.venv` 里跑全量：**802 passed / 23 skipped / 28 failed**
+  —— 28 个失败与改动前逐条同名（POSIX 600 权限、缺 `/usr/bin/curl`、
+  无 Jellyfin 上游、Windows pid 语义），没有新增失败
