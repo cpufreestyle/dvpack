@@ -314,10 +314,10 @@ Infuse 里能点亮=用户能正常看到 DV。dvplay 只是个排障客户端�
    `dvh1+dvcC` / `dvh1.05.06` + `VIDEO-RANGE=PQ` / RPU 自洽 / P5 保持。合成 P5 源
    自然签成 `color_range=tv`（与本地板 Apple 参考一致）。
 
-## 未提交的真机待决 WIP（不轻动）
-`dvpack/dplus.py`、`dvpack/remux.py`(source_full_range/dv_signalling_bsf 按源推导)、
-`dvpack/relay.py`、`dvpack/serve.py`、`scripts/p7_to_p5.py` 等——range 位永久修法
-正等真机结果定型，故未入库。
+## 未提交的真机待决 WIP（不轻动）—— 已于 2026-10-02 收口，见下方补注
+> **2026-11-30 补注**：本节原来列的 `dvpack/dplus.py`、`dvpack/remux.py`、`dvpack/relay.py`、`dvpack/serve.py`、`scripts/p7_to_p5.py` **现在全部在仓库里**；range 位的永久修法（`source_full_range()` / `dv_signalling_bsf()`，见 remux.py）也已落地 —— 真机结果在 2026-10-02 定型（dplus.py 注释记着两个点亮版实测）。别再把这几个文件当成改动尚未入库的东西去保护，直接按仓库现状改。下面三行保留原样，只当历史。
+（历史原文，已过时）`dvpack/relay.py`、`dvpack/serve.py`、`scripts/p7_to_p5.py` 等——range 位永久修法
+（历史原文，已过时——这些文件其实都已入库）正等真机结果定型，故未入库。
 
 ## 播放/循环（2026-09-27）
 - 给"主卧"Apple TV 装了含 200× 自动重播的 dvplay（PlayerModel.bindEndOfItem）。
