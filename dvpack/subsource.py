@@ -195,6 +195,9 @@ def resolve_local_texts(
     fetcher 可注入（测试用）；默认 jfpack.fetch_subtitle_texts。info 是
     probe.SourceInfo；为 None 时跳过 L1 只问缓存。
     """
+    texts: dict[str, str] = {}
+    level = ""
+    note = ""
     if info is not None:
         from .jfpack import fetch_subtitle_texts
 
@@ -204,13 +207,33 @@ def resolve_local_texts(
         except Exception:
             texts = {}
         if texts:
-            return SubtitleResolution(texts, JELLYFIN)
+            level = JELLYFIN
+    # 缓存按语言**补缺**，不是「Jellyfin 全无时才用」：
+    # 实测有中文没英文的片（en 轨只有 1 条），手工/在线补的 en.vtt 正好补上；
+    # 旧口径「Jellyfin 有就直接返回」会让补的英文永远轮不到。
     if cache_dir is not None:
-        texts, meta = load_cached_texts(cache_dir)
-        if texts:
-            return SubtitleResolution(
-                texts, CACHE, "缓存于 %s" % meta.get("fetched_at", "?")
-            )
+        cached, meta = load_cached_texts(cache_dir)
+        # 缓存与源按语言逐条比较，两种情况缓存胜出：
+        # 1) 源**缺**该语言 → 非空缓存兜底（老契约：补缺优先）；
+        # 2) 源**有但残缺**（cue 更少）→ 条数多者胜覆盖——源的 en 轨可能只有
+        #    1 条（实测 48 字节），看着"有"其实等于没有，缓存里是完整字幕就该覆盖。
+        # 不比条数相等的情况：Jellyfin 自家文本轨与缓存同条数时信源（保 JELLYFIN 纯度）。
+        def _cues(body: str) -> int:
+            return (body or "").count("-->")
+
+        filled = [
+            lang for lang, body in cached.items()
+            if body.strip()
+            and (not (texts.get(lang) or "").strip()
+                 or _cues(body) > _cues(texts.get(lang) or ""))
+        ]
+        for lang in filled:
+            texts[lang] = cached[lang]
+        if filled:
+            level = (level + "+" + CACHE).strip("+")
+            note = "缓存补 %s 于 %s" % ("/".join(filled), meta.get("fetched_at", "?"))
+    if texts:
+        return SubtitleResolution(texts, level, note)
     return SubtitleResolution({}, "")
 
 

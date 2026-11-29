@@ -198,11 +198,11 @@ def pack_site(tmp_path: Path, monkeypatch):
     # 路由用例只验 302/400 与 calls 记账，spawn 一律 no-op。
     monkeypatch.setattr(
         serve_module.HlsRequestHandler, "_spawn_full_pack",
-        lambda self, src, item_id, maps: None,
+        lambda self, src, item_id, maps, name="": None,
     )
     monkeypatch.setattr(
         serve_module.HlsRequestHandler, "_spawn_online_subs",
-        lambda self, src, item_id, out_dir: None,
+        lambda self, src, item_id, out_dir, name="": None,
     )
     httpd = serve(root, 0)
     httpd.daemon_threads = True
@@ -258,7 +258,7 @@ def test_pack_redirects_to_absolute_master(pack_site):
 @pytest.mark.parametrize(
     ("requested", "expected"),
     [
-        ("0", INSTANT_PACK_SECONDS),  # 0=全片：先秒开 20s，全片后台补
+        ("0", INSTANT_PACK_SECONDS),  # 0=全片：先秒开预览段，全片后台补
         ("-5", 1.0),
         ("99999", WARM_PACK_SECONDS),  # 夹到上限后再受 warm 封顶
         ("30", 30.0),  # 区间内原样
@@ -422,6 +422,24 @@ def test_jfpack_can_keep_colr_control_arm(tmp_path: Path):
     assert 39 in types, f"对照臂应保留 39 数组，现有 {types}"
     assert result.verification.ok, result.verification.problems
 
+
+#: NAS 上的真实 AVC 片源（MiniDLNA 媒体库）。
+#: 2026-11-28 实测：这条源打 /jf/pack 时报
+#: `ValueError: init 段里找不到 hvcC box`（AVC 的配置盒是 avcC），
+#: 端点回 502，电视侧表现是「点 NAS 影片播放失败」。
+NAS_AVC_SRC = os.environ.get("DVPACK_NAS_AVC_URL", "")
+needs_nas = pytest.mark.skipif(not NAS_AVC_SRC, reason="缺 DVPACK_NAS_AVC_URL")
+
+
+@needs_nas
+def test_jfpack_handles_avc_source_without_hvcC(tmp_path: Path):
+    """AVC 片源必须能打包成功：master 写 avc1.*，不能因缺 hvcC 炸穿。"""
+    result = pack_source(NAS_AVC_SRC, tmp_path / "avc", seconds=6, segment_seconds=6.0)
+    assert result.verification.ok, result.verification.problems
+    master = result.master.read_text(encoding="utf-8")
+    assert "avc1." in master, master
+    assert "hvc1" not in master, master
+
 JF_SRC = "http://192.168.1.68:8096/Videos/ab47/stream.mkv?static=true&api_key=KEY"
 
 
@@ -577,3 +595,17 @@ def test_touch_active_pack_refreshes_playlist_mtime(tmp_path: Path):
     _touch_active_pack(str(pack / "subs" / "en.m3u8"))
     _touch_active_pack(str(tmp_path / "plain.m3u8"))
     assert playlist.stat().st_mtime == stamp
+
+
+def test_loopback_src_is_rejected_by_default(monkeypatch):
+    """回环默认不放行（SSRF 闸）：127.0.0.1 不算私网。"""
+    monkeypatch.delenv("DVPACK_ALLOW_LOOPBACK_SRC", raising=False)
+    _patch_resolver(monkeypatch, ["127.0.0.1"])
+    assert not _valid_pack_src("http://127.0.0.1:8096/Videos/a/stream.mkv")
+
+
+def test_loopback_src_allowed_when_serve_shares_host_with_jellyfin(monkeypatch):
+    """serve 与 Jellyfin 同机（serve 搬去 NUC9、源走 127.0.0.1:8096）时显式放行。"""
+    monkeypatch.setenv("DVPACK_ALLOW_LOOPBACK_SRC", "1")
+    _patch_resolver(monkeypatch, ["127.0.0.1"])
+    assert _valid_pack_src("http://127.0.0.1:8096/Videos/a/stream.mkv")
