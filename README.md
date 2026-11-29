@@ -152,7 +152,10 @@ uv run pytest            # 或：uv run --project . pytest
   `playlist.py`（HLS 列表）、`subs.py`（字幕轨）、`probe.py`（ffprobe）
 - `tools/` — `subfetch.py`（字幕抓取）
 - `tests/` — 套件：260+ 例，真机口径全部钉死在断言里
-- `scripts/` — `dvassert.sh`、`p7_to_p5.py`、`matrix.py` 等验收脚本
+- `scripts/` — `dvassert.sh`、`p7_to_p5.py`、`matrix.py` 等验收脚本；
+  **NUC9 出片**（片库主机上跑，产物落 `movie2` 内部）：`nuc9-native.md`（设计说明）、
+  `nuc9-native.ps1` / `nuc9-native.sh`（审计 → 空间预检 → 出片）、
+  `nuc9-fix-inplace.py`（空间放不下时**校验通过后就地替换**，路径不变 → 书签不断）
 - `HANDOFF.md` — 逐轮会话交接日志（v1→最新），排障历史与踩坑都在里面
 - `docs/` — 早期交接存档
 

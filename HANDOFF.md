@@ -1,3 +1,660 @@
+# HANDOFF v45 (2026-11-29 17:25) — 接手快照：三条链的现状、已定论的事实、卡点与动手顺序
+
+> 这是**跨仓库**的接手快照。三条链的详细记录在各自仓库：
+> 本仓库（dvpack）见 v37~v44；`cpufreestyle/dvplay` 见 2026-11-29 16:30/17:20 段；
+> `cpufreestyle/tcl-q10g-tv-opt` 见 `docs/HANDOFF.md` §3.7 与「当前进度」表。
+
+## 0. 三条链的现状
+
+| 链 | 目标 | 现状 |
+|---|---|---|
+| **A. 电视原生媒体中心**（TCL Q10G，192.168.1.16） | DV 徽标 + 断点续播 | 重封装链路齐了（faststart / DV 信令 / 稳定路径 / 空间预检 / `dvpack resume` / 两个验收脚本）。**续播的真机根因已定位**：电视只在**切后台（HOME）**时写书签，BACK 不写。真实 NAS 浏览路径待复验（卡片已丢） |
+| **B. Apple TV dvplay** | 进媒体库直接播上次断点 | **已实现并真机验通**：`继续观看` 排 → 点进去 `seek 66.7s`。根因是那一排只看 Jellyfin 进度，而我们的播放不经 Jellyfin session → 改成本地续播存档兜底 |
+| **C. NUC9 出片/打包** | 缓存与 serve 搬去 NUC9 | 代码前置已备好（磁盘闸可配、回环 src 可放行、一键部署脚本）；**执行卡在 NUC9 凭据** |
+
+## 1. 已定论的事实（都有实测证据，别再重推）
+
+1. **电视的断点续播开关是「切后台」**：HOME → 重进从上次位置继续（3 次复现，±1s）；
+   BACK 关播放器 → 从头播（4 次复现一致）。**用 BACK 关掉就等于不留书签**。
+2. **moov 前置对本地文件的续播无影响**（moov 在尾的片子照样续上 78.7s）；
+   它决定的是**网络渐进拉取**下的起播与进度条。旧结论「moov 在尾 = 不能续播」**已推翻**，
+   代码文案已改 + 有回归锁。
+3. **看完即清书签 / 短片测不出**：30 秒样本播完书签被清，续播必须用长片且别播到片尾。
+4. **书签按绝对路径记**（`toFileUri`）：产物挪位置 = 换书签名；产物必须落在电视浏览得到的共享**内部**。
+5. **媒体中心只扫 `/storage/emulated/0/userdata/{Camera,multiscreen,screenshot}/`**，
+   放别处一律看不见；它的 NAS 卡片会**丢**（源条目丢，不是密码问题）。
+6. **Apple TV 的「继续观看」排早就存在**，但只看 Jellyfin 的 `PlayedPercentage`；
+   我们这条链的播放不经 Jellyfin session → 那一排永远空。改成用 dvplay 自己的续播存档兜底。
+7. **Jellyfin（192.168.1.68:8096）这个版本不吃 `api_key` 查询参数**，
+   认证必须 `Authorization: MediaBrowser Token="…"` 头。dvplay 的**海报 URL 用 api_key** → 401 → 海报全空（既有 bug）。
+8. **serve 的磁盘闸 24GB 可配**（`DVPACK_MIN_FREE_GB`）；**回环 src 默认不放行**
+   （`DVPACK_ALLOW_LOOPBACK_SRC` 才开）——serve 搬去 NUC9 后源要走 127.0.0.1:8096，必须开。
+9. **片库空间不够放独立产物**：片库 376.9GB、NUC9 的 **D 盘只剩 57GB**，53 部待修片的
+   独立产物要 **314GB** → `movie2/_dv/` 那种独立目录**根本放不下**。
+   全量处理只能**就地替换**（`scripts/nuc9-fix-inplace.py`：产物落临时目录 → 三道闸校验
+   → 原片改名 `.orig` → 产物改名回原路径 → 删 `.orig`；**路径不变 → 电视书签不断**）。
+   `nuc9-native.ps1/.sh` 是独立产物目录那条路的通用实现，本机别用它跑全量。
+
+## 2. 卡点（都需要用户动作）
+
+| # | 卡点 | 需要什么 |
+|---|---|---|
+| 1 | **NUC9 访问凭据** | 公钥装进 `C:\ProgramData\ssh\administrators_authorized_keys`（或给 Windows 账号密码；本机有 `sshpass`）。公钥：`ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILhT/leDunBWYddgIxCwlJP9imx9Qk9w6hvsheHWojzG a1-6@michael` |
+| 2 | **电视媒体中心的 movie2 卡片** | 用户自己在电视上「添加NAS设备」（IP 192.168.1.68 + 账号密码） |
+| 3 | **serve 搬 NUC9 后 dvplay 的地址** | pack host 由自动发现接管；兜底手填 `192.168.1.68:8899` |
+
+## 3. 拿到凭据后的动手顺序
+
+1. `scp dvpack-nuc9.zip` → NUC9 → 解到 `C:\dvpack` → 跑 `scripts/nuc9-serve.ps1`
+   （缓存落 NUC9 本机卷、serve 监听 :8899、源走同机 Jellyfin、计划任务 + 防火墙 + 自检）
+2. 装自愈：`scripts/nuc9-repair-jellyfin.ps1` + `jellyfin_watch.py`（Jellyfin 反复挂过 ≥3 次）
+3. 从 Mac 侧验 `http://192.168.1.68:8899/` 与 `/jf/pack` 出包 → 确认 Mac 磁盘不再被吃
+4. 电视上重新添加 movie2 → `scripts/verify-resume-browse-tv.sh` 跑**真实浏览路径**的续播验收
+5. Mac 上的 serve 停掉（launchd `com.dvpack.serve`）→ Mac 彻底不在这条链路上
+
+## 4. 未提交清单（三仓库）
+
+- **dvpack**：`dvpack/native.py`（faststart + `resume_check` + 文案纠错）、`dvpack/bmff.py`、
+  `dvpack/__main__.py`（`dvpack resume`）、`dvpack/serve.py`（两个环境变量）、
+  `tests/test_native.py`、`tests/test_jfpack.py`、`scripts/{verify-resume-tv.sh,verify-resume-browse-tv.sh,jellyfin_watch.py,jellyfin-watch.ps1,nuc9-repair-jellyfin.ps1,nuc9-native.ps1,nuc9-native.sh,nuc9-serve.ps1,nuc9-native.md}`、`HANDOFF.md`
+- **dvplay**：`dvplay/ContentView.swift`（继续观看口径 + 进度覆盖 + 遥测钩子）、`dvplay/PlayerModel.swift`（`ResumeStore.all()`）
+  ——⚠️ 这两个文件里还压着**本轮之前**未提交的字幕/NAS/首页分页改动，别当成全是本轮的
+- **tcl-q10g-tv-opt**：只有 `docs/HANDOFF.md`
+- 部署包 `_out/nuc9-deploy/dvpack-nuc9.zip`（323MB，已含最新代码；**还没打到 NUC9**）
+
+---
+
+# HANDOFF v44 (2026-11-29 17:05) — 缓存清空腾出 60GB；「缓存放 NUC9」的两处代码前置 + 一键部署脚本
+
+## 一句话结论
+用户拍板：① 删缓存；② 以后**缓存能不能放 NUC9**。① 已做（60GB 已回收，磁盘 7Gi → **69Gi**，
+全量测试 883 passed 全绿）。② **能**，但要连着 serve 一起搬才划算——本轮把两处会挡路的
+代码前置修掉（磁盘闸可配、回环 src 可放行），并写好 `scripts/nuc9-serve.ps1` 一键部署。
+**执行还差一步：NUC9 的公钥/密码还没给**（`ssh root@.68` 仍是 Permission denied）。
+
+## 1. 缓存清理
+- `_out/dv_p7_fix`（60GB，serve 的打包缓存根）已删；serve 由 launchd
+  `com.dvpack.serve`（KeepAlive=true）托管，**删完必须重建目录**，否则 serve 起不来
+  （日志：`失败：目录不存在：…/_out/dv_p7_fix`）。已重建 + `launchctl kickstart`，:8899 正常。
+- 删除走的是回收站（可恢复）；**回收站要清空才真正释放**（用户已清）→ 磁盘从 7Gi 回到 69Gi。
+- 之前 `tests/test_jfpack.py` 那 8 例 507（磁盘闸 24GB > 可用）随之转绿。
+
+## 2. 「缓存放 NUC9」的两处代码前置
+
+### 2.1 磁盘闸可配（`DVPACK_MIN_FREE_GB`）
+`serve.py` 的 `MIN_FREE_BYTES = 24GB` 原为硬编码。改成读环境变量（**默认仍是 24GB**，
+非法值回退）。缓存在哪卷，闸就看哪卷的剩余量——缓存搬到 NUC9，闸自动改成看 NUC9。
+
+### 2.2 回环 src 可放行（`DVPACK_ALLOW_LOOPBACK_SRC`）
+**这是搬 serve 上去的真拦路虎**：`_is_private_ipv4` 只放行 10/8、172.16/12、192.168/16，
+**127.0.0.1 不算私网** → serve 搬到 NUC9 后若从同机 Jellyfin 取源（`http://127.0.0.1:8096`），
+`/jf/pack` 会回 **400 src must be a private-network http url**。
+加环境变量显式放行（**默认仍关**，这是兼做 SSRF 闸的校验，不该默认松）。
+两例测试守着：`test_loopback_src_is_rejected_by_default` /
+`test_loopback_src_allowed_when_serve_shares_host_with_jellyfin`。
+
+## 3. 一键部署脚本 `scripts/nuc9-serve.ps1`
+在 NUC9 上部署 serve，**缓存落在 NUC9 的卷上**：
+- uv + venv + `uv pip install -e .`；缺 `ffmpeg.exe` 就从 GitHub 拉 win64 版
+- 缓存根参数化（`-CacheRoot`，可指本机卷，也可指 `\\DH-NUC9\movie2\_dvpack_cache`）
+- 启动器带**监督循环**（serve 崩了 10 秒后拉起）+ 两个关键环境变量
+  （`DVPACK_ALLOW_LOOPBACK_SRC=1`、`DVPACK_MIN_FREE_GB=6`）
+- 计划任务（登录即起）、防火墙规则（:8899）、起一份并自检
+- 收尾打印「dvplay 的 pack host 填哪」+ 提醒「Jellyfin 地址别填 127.0.0.1（那是 Apple TV 自己）」
+- ⚠️ 本机 macOS 无 PowerShell，只做了**结构体检**（括号/引号配平 + 关键要素齐全），
+  **未在 Windows 上执行过**；上机先手跑一次。
+
+## 4. 两种「缓存放 NUC9」的形态
+| 形态 | 做法 | 代价 |
+|---|---|---|
+| A. serve 仍在 Mac，缓存挂 NUC9 | SMB 挂载后 `dvpack serve /Volumes/<挂载点>` | 分片是小文件，SMB 写慢；Apple TV 仍绕 Mac |
+| **B. serve 一起搬 NUC9（推荐）** | `nuc9-serve.ps1`，缓存落 NUC9 本机卷 | 源走同机 Jellyfin（最快）、Apple TV 直连 NUC9:8899、**Mac 完全不在这条链路上** |
+
+B 还需要 dvplay 侧把 pack host 从 Mac 的 IP 改成 NUC9 的 IP（`192.168.1.68:8899`）。
+
+## 5. 还差什么
+- **NUC9 的访问凭据**：公钥还没装（`ssh -i ~/.ssh/id_ed25519 root@192.168.1.68` 仍 Permission denied），
+  或给一个 Windows 账号密码。装好后我就能 SSH 过去跑 `nuc9-serve.ps1`、把缓存搬走、把
+  Apple TV 的 pack host 指过去。
+- `dvpack-nuc9.zip` 部署包已含 dvpack + Windows 版 ffmpeg 二进制 + 全部脚本，但**还没打到 NUC9 上**
+  （要用 SMB 或 SCP，都需要凭据）。
+- 未 commit：本轮改动 `dvpack/serve.py`（两个环境变量）、`tests/test_jfpack.py`（两例）、
+  `scripts/nuc9-serve.ps1`（新）、`HANDOFF.md`。
+
+---
+
+# HANDOFF v43 (2026-11-29 16:50) — serve 的磁盘闸改成可配（`DVPACK_MIN_FREE_GB`），为 dvplay 续播验收腾出打包空间
+
+## 一句话结论
+给 dvplay 装「继续观看」做真机验收时，撞到 **serve 的 507 磁盘闸**：`/jf/pack` 回
+`disk full, pack refused`（`serve.py:1413`）。原因是 Mac 只剩 **11GB**，而闸是硬编码的
+`MIN_FREE_BYTES = 24GB`；而用户那 60GB 的 `_out/dv_p7_fix/_jf` 缓存**不能擅自删**。
+→ 把闸改成环境变量可配（默认仍是 24GB），另起一个实例用 3GB 保留线 + 临时缓存目录来验收。
+
+## 改动
+- `dvpack/serve.py`：`MIN_FREE_BYTES` 改为 `_min_free_bytes()`，读 `DVPACK_MIN_FREE_GB`
+  （GB，非法值回退 24GB，下限 1GB）。**默认行为不变**，全片包仍建议留 24GB。
+- 验收用实例：`DVPACK_MIN_FREE_GB=3 python -m dvpack serve /tmp/qwenwork/dvserve --port 8902 --host 0.0.0.0`
+
+## 顺带记录（本轮实测到的）
+- **Mac 磁盘告急**：`/System/Volumes/Data` 只剩 11GB（99%）。大头是**用户的打包缓存**
+  `_out/dv_p7_fix`（60GB，其中 `_jf` 按片缓存）。清空回收站能再回收约 2.5GB。
+  这也是 `tests/test_jfpack.py` 那 8 例 507 失败的原因（保留线 24GB）。
+- **Jellyfin 复活了**（用户重启了容器：`/System/Info/Public` 200），但发现**这个版本不吃
+  `api_key` 查询参数** —— 认证必须走 `Authorization: MediaBrowser Token="…"` 头。
+  dvplay 的列表请求用 Token 头（正常），**海报 URL 用 `api_key`** → 401 → 日志刷
+  「海报连续取不到，判定服务端不可达」→ 片库海报一片空白。**既有 bug，未修**（在 dvplay 侧）。
+- dvplay 真机验收结果见 `cpufreestyle/dvplay` 的 `HANDOFF.md`（2026-11-29 16:30 段）：
+  「继续观看」这一排 → 点进去直接跳到 66.7s，**真机通过**。
+
+---
+
+# HANDOFF v42 (2026-11-29 14:55) — Jellyfin 登录不了：容器已停、端口代理残留；配自愈脚本
+
+## 一句话结论
+用户报「无法登陆 jellyfin」。诊断：**不是网络、不是密码，是 Jellyfin 的 HTTP 端点已死**——
+8096 端口照常 accept 但**一个字节都不回**（容器已停，Windows 上 Docker 的端口代理还挂着）。
+典型症状是「网页能打开、连不上、登录必然失败」。修法是在 NUC9 上重启容器；
+并已配好自愈脚本（`scripts/jellyfin_watch.py`，本机四例全测过）。
+
+## 1. 证据
+| 探测 | 结果 |
+|---|---|
+| Mac → .68:8096 TCP | **连得上**（5~70ms） |
+| Mac → .68:8096 HTTP | **20s 零字节**，连发 6 次（跨 60s）全部一致 |
+| 电视 → .68:8096 HTTP | 同样连上、同样不回话（**跨机器对照** → 不是本机路径问题） |
+| .68 其它端口 | 8920 / 1900 / 32400 **全关**，只有 8096 还挂着（指向"残留端口代理"） |
+| .68:445 (SMB) | **正常应答认证错误** → 主机活着、NAS 正常，只有容器死了 |
+| 媒体中心启动日志 | 无任何 SMB 尝试 → 源条目丢失（另一件事，见 v41） |
+
+## 2. 这不是第一次
+交接记录里至少 3 次同类：v??「Jellyfin 端口关闭（ping 通、8096 不通），容器需在宿主机处理」、
+「第三次挂掉后用户已重启容器」、「docker 容器起着、Jellyfin 服务端健康（/health 200）」。
+**今天的变体更隐蔽**：端口通、HTTP 死。
+→ 只探「端口通不通」的自愈逻辑会误判成健康，必须探 **HTTP 是否真的回话**。
+
+## 3. 立即修法（在 NUC9 上做）
+```powershell
+docker ps -a                       # 看 jellyfin 容器状态（多半是 Exited）
+docker start jellyfin              # 或 docker restart jellyfin
+docker logs --tail 100 jellyfin    # 起不来就看这个（多半是数据卷/权限/上次没正常退出）
+```
+恢复后自检：`curl http://192.168.1.68:8096/System/Info/Public` 应返回 JSON。
+
+**一键版（本轮新增，`scripts/nuc9-repair-jellyfin.ps1`）**：找容器 → 重启 → HTTP 自检 →
+装看门狗计划任务（每 10 分钟）。在 NUC9 上以管理员 PowerShell 跑：
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\nuc9-repair-jellyfin.ps1
+```
+⚠️ 本机 macOS 无 PowerShell，`.ps1` 只做了**结构体检**（括号/引号配平 + 三要素齐全），
+没在 Windows 上执行过；上机先手跑一次。
+
+**为什么远程接不上**：Mac 上没装 Microsoft Remote Desktop（3389 开着但没客户端），
+SSH 又要凭据 → 只能由用户在 NUC9 本机/RDP 上执行。
+
+## 3.1 排除项（避免误判）
+- **不是崩溃循环**：2.5 分钟内 6 次探测，**一次都没响应过**（每次 10s 零字节）——
+  崩溃循环会偶发响应。→ 彻底死掉，不是抖。
+- **不是端口不通**：8096 TCP 秒连（5~70ms）→ 是"端口代理还挂着、后端已死"。
+- **不是网络/认证**：电视侧同样连上不回话（跨机器对照）；SMB(445) 正常应答认证错误。
+
+## 4. 自愈脚本（本轮新增）
+- **`scripts/jellyfin_watch.py`**（跨平台，本机**四例实测**）：
+  | 用例 | 期望 | 实测 |
+  |---|---|---|
+  | 端口通 + HTTP 不回话 | 不健康 | ✅ 判「HTTP 无响应：timed out」 |
+  | **今天真坏掉的 Jellyfin** | 不健康 | ✅ 同上 |
+  | 健康接口（假 Jellyfin JSON） | 健康，退出码 0 | ✅ |
+  | 端口关闭 | 不健康 | ✅ 判「端口不通：Connection refused」 |
+  用法：`python scripts/jellyfin_watch.py --url http://127.0.0.1:8096/System/Info/Public --failures 2`
+- **`scripts/jellyfin-watch.ps1`**：Windows 无 Python 时的备选（原生计划任务版）。
+  ⚠️ 本机 macOS 没有 PowerShell，**这份没有执行过**，只做了静态检查——上机后先手动跑一次。
+
+## 5. 影响面（重要）
+- Jellyfin 只在 **Apple TV / dvplay** 那条链上（`dvplay → Jellyfin 原片转码`）。
+- **电视原生媒体中心那条链走 SMB（445 正常），不受 Jellyfin 影响** —— 加 movie2 卡片与
+  NUC9 出片照常做，不必等 Jellyfin。
+
+## 6. 状态
+- 本轮新增未提交：`scripts/jellyfin_watch.py`、`scripts/jellyfin-watch.ps1`。
+- 其余未提交改动同 v41（native.py / __main__.py / test_native.py / verify-resume-tv.sh / HANDOFF）。
+
+---
+
+# HANDOFF v41 (2026-11-29 14:40) — NUC9 开机后的现状核对 + 媒体中心的 NAS 卡片丢了（源条目没了，不是凭据失效）
+
+## 一句话结论
+NUC9（192.168.1.68）**已开机**（Mac → .68 的 445/139/8096/22 全开）。
+但**电视媒体中心里保存的 movie2 卡片不见了**——启动时 logcat 里**完全没有 SMB 连接尝试**，
+说明是**源条目丢了**（不是密码过期导致连不上）。要恢复必须重新添加 → 需要 SMB 账号密码。
+用户选择自己上电视加回。NUC9 是 **Windows**（SSH banner = `OpenSSH_for_Windows_9.5`），
+所以 dvpack 的 Windows 部署线（`scripts/nuc9-native.ps1`）是对的那条。
+
+## 1. 实测到的事实
+| 项 | 结果 |
+|---|---|
+| NUC9 系统 | **Windows**（SSH banner `OpenSSH_for_Windows_9.5`）——之前"Linux + root/nvdspk01"的旧记录是错的 |
+| 端口 | 445/139/8096/22 全开（Mac 侧） |
+| SMB 匿名 | 被拒（`smbutil view -N //guest@…` → Invalid argument） |
+| SSH 认证方式 | 服务器接受 **publickey, password, keyboard-interactive**（root / nvdspk01 / administrator 三个账号都存在，只是没凭据） |
+| 媒体中心 NAS 卡片 | **没了**。11-22 的 `native-nas.xml` 快照里首页是 4 张卡（`192.168.1.68`/`movie2` + 媒体中心 + 本地存储 + 添加NAS设备），今天只剩 3 张 |
+| 启动时是否连 NAS | **完全没连**（logcat 无 SMB/mount/auth 痕迹）→ 源条目丢失，不是凭据失效 |
+| 电视上的旧快照 | `/sdcard/` 下有 11-22 那次会话留的 `movie.xml`(Nova 界面快照, 带 movie2 片库) / `native-nas.xml`(媒体中心 NAS 卡) / `nas.xml` / `media.xml` —— **对不上现在**，别当现状用 |
+
+## 2. 电视上加回 movie2 的步骤（用户执行）
+媒体中心 → **添加NAS设备** → IP `192.168.1.68` → 填用户名/密码 → 连接 →
+选 `movie2` → 选路径 → 回到首页应出现 `192.168.1.68/movie2` 卡片。
+
+## 3. 加好之后怎么验（脚本已就绪）
+`scripts/verify-resume-tv.sh --manual` —— 人工驱动模式，专治「媒体中心浏览 NAS 的真实路径」
+（intent 拉起只适用于本地文件）。脚本每 0.5s 读一次 `media_session` 位置：
+1. 检测到播放开始 → 提示**按 HOME 回桌面**（不是 BACK）→ 等 10s
+2. 检测到重新进入 → 取起始位置 → 与退出位置比对 → PASS/FAIL
+   （PASS 判据：起始位置 ≥ 一半且 ≥5s，即"不是从 0 开始"）
+另有本地文件模式：`verify-resume-tv.sh /sdcard/Movies/x.mp4 --play 80`（已实测 PASS）。
+
+## 4. 让出片真的落在 NUC9 上（需要一次凭据）
+`scripts/nuc9-native.ps1` 是 Windows 版，产物直接写 `movie2\_dv`（保持库内层级）。
+要在 NUC9 上直接跑，需要 SSH 进去：
+- **推荐**：把本机公钥装到 NUC9 的 Windows 账号
+  （`C:\Users\<用户>\.ssh\authorized_keys`，内容为下面这把公钥）：
+  ```
+  ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILhT/leDunBWYddgIxCwlJP9imx9Qk9w6hvsheHWojzG a1-6@michael
+  ```
+- 或：给一个 Windows 账号密码（服务器已接受 password 认证）。
+拿到之后：SSH 过去 → 传仓库 → 跑 `nuc9-native.ps1` → 产物落 movie2\_dv → 电视直接能看。
+
+## 5. 状态
+- 本轮未提交改动：`scripts/verify-resume-tv.sh`（新增 `--manual` 模式）、
+  `dvpack/native.py`、`dvpack/__main__.py`、`tests/test_native.py`、`HANDOFF.md`。
+- 电视上仍有约 3.4GB 测试文件（`/sdcard/Movies/{E,E2,ET,F,G,H,fresh-long-*}.mp4`），验收后可删。
+
+---
+
+# HANDOFF v40 (2026-11-29 14:15) — 「断点续播没成功」根因定位 + dvpack 把续播做成可判定、可验收的一等能力
+
+## 一句话结论
+用户报「断点续播没成功」。真机挖下来，**根因不在文件、也不在 moov**：
+**电视端只在「切后台（HOME）」时写书签；用 BACK 把播放器关掉时不写** →
+再进入必然从头播，看起来就是续播没生效。
+实测对照（同一台 MAGE20-A1，同一批文件，独立复现）：
+
+| 触发方式 | 重进后的起始位置 | 结论 | 复现次数 |
+|---|---|---|---|
+| **HOME 切后台** | ≈退出位置（78.5s→78.9s / 155s→161s） | **续上** | 3 次，均 ±1s ✅ |
+| BACK 关闭播放器 | ≈0（3~4s） | 从头播 | 4 次一致 ❌ |
+| 暂停后 BACK | ≈4s | 从头播 | 1 次 ❌ |
+
+**moov 前置与否不影响本地文件的续播**：moov 在尾的片子（ET.mp4）用 HOME 协议同样续上 78.7s。
+moov 决定的是**网络渐进拉取**（HTTP / SMB 流式）下的起播速度与进度条可用性。
+→ 之前 audit 判据里「moov 在尾 = 断点续播不成立」的措辞**是错的**，本轮已改。
+
+---
+
+## 1. 今天的真机实验（方法与证据）
+
+### 1.1 仪器（都是绕开限制后找到的）
+- **播放位置**：唯一可读接口是 `dumpsys media_session` 的
+  `state=PlaybackState {state=3, position=…}`（2=PAUSED、3=PLAYING，**别读反**）。
+  position 是**快照**（应用发布状态时才有值），不是心跳。
+- **杀进程**：播放器在独立进程 `com.tcl.ui_mediaCenter:videoPlayer`，
+  `am force-stop com.tcl.ui_mediaCenter` 会连它一起杀（实测干净）——
+  **不杀就量到"会话没结束"，不是"书签生效"**，这是第一轮误判的根源。
+- **截图**：这台电视的 screencap 抓不到播放器表面（恒定 10,595 字节黑帧；
+  桌面能截到 1.8MB）→ 放弃读屏幕 HUD，改用 media_session 量位置。
+  另：`adb exec-out screencap -p > x.png` 会混入 wrapper 输出导致 PNG 损坏，
+  必须 `adb shell screencap -p /sdcard/s.png` 再 pull。
+- **读不到的东西**：书签 provider（`…video_player.bookmark.BookMarkProvider`）**未导出**，
+  adb shell(uid 2000) 被拒；电视是 production build，`adb root` 不行 →
+  只能用行为反推，不能直读 DB。
+- **应用日志**：release 包不吐 logcat（`dumpsys logcat --pid` 空）→ 只有 dex 里的字符串常量可静态读。
+
+### 1.2 协议（现在固化成脚本）
+```
+播放 → HOME 切后台 → 等 8s（电视写书签）→ force-stop 杀进程
+     → 用同一 URI 重进 → 读 media_session 起始位置
+```
+判据：`|重进位置 − (退出位置 + 观察延迟)| ≤ 5s` → PASS。
+
+### 1.3 附带确认的两条电视端行为
+- **看完即清书签**：30 秒片播完后 position 归 0、书签被清（电视把"看完"当完成）。
+  → **短片测不出续播**，验收必须用长片（>1 分钟，且别播到片尾）。
+- **书签按绝对路径记**（`toFileUri`）：产物挪位置/改名 = 换书签名。
+
+---
+
+## 2. dvpack 侧改动（把「断点续播」做成一等能力）
+
+### 2.1 `dvpack resume <文件或目录>`：续播就绪度判定（只读）
+```
+可续播  /tmp/x.mp4  时长 1200s  moov 前置
+不可续播  /tmp/y.mp4  时长 241s  moov 在尾  · 电视端判定为 fix：…
+```
+- 判据只覆盖 dvpack 能负责的部分：DV 信令口径是否合规（电视会不会按 DV 片源收）、
+  moov 是否前置、片长。
+- 电视端那部分（书签写入时机、路径绑定）以 `native.TV_RESUME_RULES` 打印出来，
+  **判定、文档、验收脚本同源**，不各说一套。
+
+### 2.2 `NativeVerdict` 增字段：`duration` / `moov_front`
+原来算出来了却没往外传，续播就绪度要用。
+
+### 2.3 文案纠错（重要）
+`classify` / `inspect` / `native_command` 里"moov 在尾 → 进度条拖不动、**断点续播不成立**"
+的旧说法被真机实测推翻，已改成准确表述：
+**moov 在尾影响的是网络渐进拉取下的起播与进度条；本地文件实测仍可播可续播**。
+`tests/test_native.py` 加了回归锁（断言文案里不再出现"断点续播不成立"）。
+
+### 2.4 真机验收脚本 `scripts/verify-resume-tv.sh`
+把上面那套协议做成可复跑的命令，输出 PASS/FAIL + 数字 + 诊断：
+- PASS 用例（长片）：退出 78.5s → 重进 84.8s → **PASS**
+- 负对照（30 秒片播完）：明确报**用例无效**（退出码 2）并说明"看完即清书签，短片测不出"，
+  不再像第一版那样误报 PASS。
+
+---
+
+## 3. 待办 / 边界
+- **NAS 通路的真实浏览流程仍未验**：NAS（192.168.1.68）整机不在线（Mac 与电视双侧
+  445/139/22/8096 全关，ARP 还在）。今天的实验用的是**电视本地文件 + intent 拉起**；
+  用户实际路径是「媒体中心 → NAS → 播放 → 退出 → 再进」，那条路径的"退出"动作与
+  intent 场景是否同样触发写书签，**必须在 NAS 起来后复验**。
+  （旁证：电视媒体中心的"本地存储"列表是空的，MediaStore 里只有 11-22 那个样本；
+  我们手工 `content insert` 进去的两条也没显示 → 它的本地列表另有来源，别假设 MediaStore。）
+- `dvpack resume` 目前只判 dvpack 侧；电视侧要不要"应记录但没记录"的诊断，
+  需要一个能在电视上读书签的手段（provider 未导出，只能靠脚本行为反推）。
+- 测试：新增 8 例（`tests/test_native.py` 25+7+8 = **40 passed**）；
+  全量 **871 passed / 8 failed** —— 8 例全是 `tests/test_jfpack.py` 的 507 磁盘闸
+  （保留线 24GB，本机只剩 17GB），**已用 stash 验证与本次改动无关**。
+- 未 commit。本轮改动：`dvpack/native.py`、`dvpack/__main__.py`、`tests/test_native.py`、
+  `scripts/verify-resume-tv.sh`、`HANDOFF.md`。
+- 电视上留了一批测试文件（`/sdcard/Movies/{E,E2,ET,F,G,H,fresh-long-*}.mp4`，
+  各 419MB，共约 3.4GB）——验收用完可删。
+
+---
+
+# HANDOFF v39 (2026-11-29 12:20) — 真机侧取证 + 「把出片整条搬到 NUC9」的方案与部署包
+
+## 一句话结论
+用户问「所有工作能不能放在 NUC9」。结论：**能，技术阻力几乎为零，而且 Mac 只剩 29GB 已经是硬约束**
+（单部 4K DV 5~26GB，Mac 上根本出不出一部完整片）。本轮做了两件事：
+① 在真机上把「电视原生播放器到底怎么 seek」的事实挖出来（见 §1）；
+② 按用户拍板（**产物落 movie2 内部子目录**）交付出片脚本 + 部署包（见 §2）。
+**当前阻塞：NUC9 整机不在线**（Mac 与电视双侧探测 445/139/22/8096 全关，但 ARP 仍能解析 `nuc9.local`）。
+
+---
+
+## 1. 真机侧新证的事实（今天实测，非推断）
+
+### 1.1 我们的 faststart 产物能被电视原生播放器正常播放
+方法：Mac 上起一个支持 Range(206) 的静态服务器（`/tmp/qwenwork/rangeserve.py`），
+电视通过 `am start -n com.tcl.ui_mediaCenter/...VideoPlayerActivity` 直连
+`http://192.168.1.104:8917/B-front.mp4`（moov 前置的产物）。
+- 服务端日志：`206 /B-front.mp4 Range=bytes=0-`（播放器按 Range 方式取流）
+- `dumpsys audio`：`new player piid:1895 state:started`（媒体中心进程在放）
+- `dumpsys media_session`：`state=3(PLAYING), position=20687 → 23700`（位置在推进）
+- `metadata: description=B-front`（播放器认这个文件）
+
+### 1.2 唯一能量到播放位置的接口：`dumpsys media_session` 的 PlaybackState
+```
+state=PlaybackState {state=3, position=20687, buffered position=0, speed=1.0, ...}
+```
+- `state`：2=PAUSED、3=PLAYING（**别读反**，一开始我按 2=PLAYING 判错过一轮）
+- `position` 是**快照**：应用发布状态时才有值，不是连续心跳
+- `dumpsys media_session` 里没有媒体中心的 controller（controllers: 1 是应用自己），
+  `cmd media_session` 这台电视**没有实现**（`No shell command implementation`），
+  所以没法从 adb 注入 seek 指令
+
+### 1.3 这个播放器的 seek 不走按键
+播放中与暂停下分别按 DPAD_RIGHT(22) / DPAD_LEFT(21) / MEDIA_FAST_FORWARD(90) / MEDIA_REWIND(89)，
+`position` 都不跳变（暂停时位置恒定，可作对照）。→ **seek 走屏幕上的进度条（触摸/OK），不靠遥控键**。
+APK 里的调用串印证：`SeekUiClient` / `setVideoSeek` / `onSeekComplete with postion =` /
+`continueVideoSeeking action = ` / `mPlayerSeekar.setMax` / `VideoPlayPresenterImpl onVideoSeek: 3`。
+
+### 1.4 播放器判 seek 能力看「源」，不是看文件里的索引位置
+APK 里有 `isSeekableFD` / `mIsSourceSeekable` / `mSeekEnabled`。
+实测佐证：**本地 file:// 拉起 moov 在尾的片子也能正常播到片尾**
+（`position` 走到 29577ms ≈ 30s 全片）——本地是随机读，索引在尾无所谓；
+而 HTTP 流是渐进拉取，moov 在头才占优。
+→ **faststart 的价值在「网络渐进拉取」这条路上（HTTP/部分 SMB 实现）**，
+   纯本地 FD 路径上不是生死线。这条要写进后续口径，别一刀切说「moov 在尾就一定不能 seek」。
+
+### 1.5 书签表读不到，「继续播放」只能走 UI 验
+- provider `com.tcl.ui_mediaCenter/.video_player.bookmark.BookMarkProvider` **未导出**，
+  adb shell（uid 2000）访问被拒：`SecurityException ... not exported from UID 1000`
+- 电视是 production build，`adb root` → `adbd cannot run as root in production builds`
+- 结论：想验「退出后重进提示继续播放」，只能走媒体中心浏览流程 + 读 UI 文本
+
+### 1.6 截图通道的坑
+- `adb exec-out screencap -p > x.png` 会把 wrapper 输出混进文件头（`Init wrapper sys...`），
+  产物不是合法 PNG → 必须 `adb shell screencap -p /sdcard/s.png` 再 `pull`
+- 播放视频时 screencap 是**纯黑**（硬解 overlay 抓不到）：10,595 字节；
+  同一台电视桌面截出来 1.8MB → 说明通道本身没问题，是视频层抓不到
+
+---
+
+## 2. 搬到 NUC9：用户拍板「产物落 movie2 内部子目录」
+
+### 2.1 现在搬不了
+| 探测 | 结果 |
+|---|---|
+| Mac → 192.168.1.68 | ARP 能解析 `nuc9.local`（f4:6b:8c:c3:94:ed），445/139/22/8096 **全关** |
+| 电视 → 192.168.1.68 | 同样 **全关** |
+| 电视 → Mac(192.168.1.104) | HTTP 通（52MB 秒拉完） |
+→ 双侧都不通 ⇒ 不是 Mac 的 TUN 代理挡路（旧记录的「No route to host」），
+   是 NUC9 自己关机/断网/全封。
+
+### 2.2 可行性是逐项核对过的，不是估
+- **ffmpeg Windows 版已在仓库里**：`tools/ffmpeg/bin/ffmpeg.exe` / `ffprobe.exe`（PE32+ x86-64，各 169MB）
+- `dvpack/tools.py:14` `_exe()` 按 `os.name=='nt'` 选 `.exe`；`tools.py:27` `require()` 找不到回退 PATH
+- 全包**零 Unix-only 依赖**（fcntl/pwd/termios 扫描为空），路径全 pathlib
+- 运行时**零第三方依赖**（`pyproject.toml` dependencies = []），Python 3.11+
+- **已有 Windows 部署脚本** `scripts/deploy.ps1`（提交 0443e43），它就是给「跑 Jellyfin 的那台 Windows 机」写的，
+  示例里 Jellyfin 地址就是 `http://192.168.1.68:8096` —— 正是 NUC9
+
+### 2.3 产物为什么必须落 movie2 内部（用户拍板的那条）
+1. 电视媒体中心只保存了 `192.168.1.68/movie2` 这一个 SMB 入口 → 产物在别的共享/别的盘，**电视根本看不到**
+2. 电视书签键是**绝对路径**（`toFileUri`）→ 产物落在片库里路径才稳定，挪位置=换书签名
+   → 默认子目录名用 `_dv`（`_` 前缀目录扫描时会被跳过，不会被回头当待修片重处理）
+
+### 2.4 交付物
+- `scripts/nuc9-native.ps1` —— Windows 版（`-Movie2Root` / `-OutSubDir` / `-Limit` / `-AuditOnly` /
+  `-MapShare` 顺手 `net use` 映射 / `-DryRun` / `-Force`）
+- `scripts/nuc9-native.sh` —— Linux/macOS 版（同口径参数）
+- `scripts/nuc9-native.md` —— 说明 + **NUC9 开机后的核验清单**（系统类型、movie2 路径、产物卷剩余、Python、ffmpeg、短路径要求）
+- 部署包：`_out/nuc9-deploy/dvpack-nuc9.zip`（**323MB / 38 文件**：dvpack 包 + 两个 Windows ffmpeg 二进制 + 三个脚本 + README）
+
+### 2.5 实跑验证（不是纸面）
+- `nuc9-native.sh --audit-only`：审计输出 + 空间预算正常
+- `nuc9-native.sh --limit 1`：出片成功 → 产物落 `movie2/_dv/A/movie1-dv.mp4`（**库内层级保持**），
+  `faststart=是` / `dvh1+dvcC` / RPU=57387B，**原片未动**
+- **解包自检**：把 zip 解到干净目录后 `python -m dvpack audit` 照常跑 → 包内容齐全，不依赖仓库其余部分
+
+### 2.6 开机后核验清单（写进 `scripts/nuc9-native.md`）
+1. 系统类型：`uname -a`（Linux）还是 `systeminfo`（Windows）
+   —— 两边记录打架：tv-opt 写「Windows / NetBIOS DH-NUC9 / WORKGROUP / C$ D$ E$ F$」，
+   dvpack 旧记录写「SSH root 与 nvdspk01 Permission denied + docker bridge 172.17.0.2」（像 Linux）
+2. `movie2` 的路径（Linux 挂载点 / Windows 盘符）
+3. 产物卷剩余空间（脚本自己算整批预算并拦下空间不足的批次）
+4. Python 3.11+（Windows 可跑 `scripts\deploy.ps1` 一键装 uv + venv + 备 ffmpeg.exe）
+5. `tools/ffmpeg/bin/ffmpeg.exe`（Windows）或系统 ffmpeg（Linux）
+6. 仓库放 `C:\dvpack` 这类**不带空格**的短路径
+
+---
+
+## 3. 本轮未完成 / 边界
+- **真机 seek / 断点续播仍未验证**：NAS 不通 + 播放器 seek 走进度条触摸（adb 注入不了）+ 书签表读不到。
+  验证路径只剩「媒体中心浏览 → 播放 → 退出 → 重进看是否提示继续播放」，得在 NUC9 起来、产物进 movie2 后做。
+- 验证用的临时服务（Mac 上的 Range 服务器 `/tmp/qwenwork/rangeserve.py`、impacket SMB 服务器
+  `/tmp/qwenwork/smbvenv`）只是当时的探针，可搬可弃；NUC9 起来后用真片库验证更真实。
+- `git status` 里 `dvpack/serve.py` 的改动（新增 `/jf/probe` 端点）**不是本轮做的**，是别的会话遗留的在制品。
+- 本轮新增未提交文件：`scripts/nuc9-native.{ps1,sh,md}`；部署包在 `_out/`（gitignored）。
+  仍未 commit。
+
+---
+
+# HANDOFF v38 (2026-11-29 11:40) — `dvpack audit/native` 加整批空间预检：跑之前先算清要腾多少 GB
+
+## 一句话结论
+用户问「需要多少磁盘」。实测结论：**产物 ≈ 待修片原大小（1.0 倍），faststart 不额外占空间**
+（输出目录峰值 53,656KB / 源 53,656KB，倍数恰好 1.000；ffmpeg 9.0.2 是「先写 mdat 再就地回填
+moov」，不留第二份副本）。但**「整批要腾多少」以前看不见**——`audit` 只报「产物另需同等空间」，
+且 `native` 的守门是**逐片**的（每片重读「当前剩余空间」），只能保证「下一片装得下」，
+装不下时中途停批、**已落盘的产物不回收**。本轮把整批预算做成显式输出，并且
+**空间不够直接不开跑**（原片不动、零副作用、退出码 1）。
+
+## 1. 改动
+- `native.SpacePlan`（冻结 dataclass）+ `native.plan_space()`：**纯只读**的空间预算计算，
+  不碰文件系统（除读卷剩余量）。`audit` 与 `native` 共用。
+- `run_from_args` 改成**两段式**：先只读扫完拿到全部判定与大小 → 打印预检 →
+  才决定是否开跑。原先是「边扫边出片、事后才报账」，等于事后才告诉用户磁盘不够。
+- 空间不足时：打印 `STOP 空间不足，不开跑：缺 N GB` 并 `return 1`，
+  **不创建产物目录、不动原片**。这行走 stdout 而非 stderr——它是正常流程反馈，
+  走 stderr 会因缓冲差异插到别处、输出顺序乱掉（实测踩到）。
+- `--limit` 语义贯穿到预算：只统计前 N 部，且在输出里标注「受 --limit 限制，只算前 N 部」，
+  免得报一个吓人的「缺 2TB」。
+- `_write_csv()` 抽出：提前 return 的分支也要能落 CSV 报告。
+
+## 2. 预检输出长什么样
+```
+待重封装 2 部，产物共需 0.1GB（保留 2GB，共要腾 2.1GB）；产物目录 /tmp/qwenwork/out 所在卷剩余 33.1GB —— 空间够
+```
+不够时：
+```
+待重封装 2 部，产物共需 0.1GB（保留 100GB，共要腾 100.1GB）；产物目录 ... 剩余 33.1GB —— 缺 67.0GB，整批装不下
+STOP   空间不足，不开跑：缺 67.0GB。换 -o 指向空间更足的卷，或用 --limit 先出前几部。
+```
+
+## 3. 验证
+- **预测 vs 实际精确吻合**：预检报「产物共需 105MB」，实跑后产物目录 `du` = 107,312KB = 105MB。
+- **空间不足场景**：`--reserve 100` → 退出码 1、**产物目录根本没被创建**、原片未动。
+- **--limit 口径**：2 部片 + `--limit 1` → 「待重封装 1 部…（受 --limit 限制，只算前 N 部）」；
+  `--limit 5`（超过片数）→ 不标截断。
+- 目录层级保持（`A/movie1-dv.mp4`），产物 `faststart=是` / `dvh1+dvcC` / RPU=57387B。
+- 测试：`pytest tests/test_native.py -q` → **32 passed**（基线 25 + 新增 7）；
+  全量 `pytest -q` → **871 passed / 22 skipped**（本轮把前几轮因磁盘不足而失败的 8 例也恢复成绿）。
+
+## 4. 本轮新踩/新证的事实
+1. **faststart 不额外占磁盘**（ffmpeg 9.0.2）：输出目录峰值 = 源大小，倍数 1.000。
+   ffmpeg 文档口径是 "Run a second pass to put the index (moov atom) at the beginning"，
+   多的是一遍 IO，**不是**多一份副本。
+2. **产物字节数 ≈ 源字节数**（`-c copy` 不重编码，moov 长度不变：
+   源 moov 21765B → 产物 21727B）。
+3. **守门逐片 ≠ 整批够**：逐片守门能防止「这一片写爆盘」，但防不住
+   「整批加起来超容量、跑到一半才停、已出的产物占着空间不退」。
+
+## 5. 待办 / 边界
+- **片库真实总量仍未知**：NAS（192.168.1.68 / .103）从 Mac 完全不通
+  （ping 不通，445/139/22/8096/8200 端口全关），`audit` 跑不了，
+  所以「待修片总大小」这个数要等网络恢复才有。**上面的 1.0 倍是实测系数，不是片库数字。**
+- 网络恢复后一条命令拿到账：
+  `python -m dvpack audit /mnt/movie2 -o /mnt/movie2-native --csv _scratch/native-audit.csv`
+  （`-o` 要指向 NAS 上的目录，预检读的是**产物目录所在卷**的剩余量，与 `-o` 一致才对）。
+- 未 `git commit`。本轮仅动 `dvpack/native.py` 与 `tests/test_native.py`。
+
+---
+
+# HANDOFF v37 (2026-11-29 10:55) — `dvpack native` 加 faststart：电视原生播放器的「断点继续播」
+
+## 一句话结论
+电视原生播放器（`com.tcl.ui_mediaCenter`）**自带书签表**，续播记忆归电视管；
+它存书签靠 `media_uri`（绝对路径）+ `break_time`，但**要能 seek 得先有索引**——
+而我们 native 工具的产物 **moov 排在文件尾**（`ftyp/free/mdat/moov`），播放器得先把整片
+读完才能建索引，进度条拖不动、书签落不下去。
+已把 **faststart（moov 前置）** 提成 `native` 的硬要求：命令层 `-movflags +faststart`，
+审计层「moov 在尾」判 `fix`，产物复检独立坐实 moov 位置、不过即删产物。
+真 DV 流闭环：MP4 源与 MKV 源两条路径产物均 **moov 在头**，与 2026-11-22 真机验收样本
+**13 项 stream 字段 + DOVI record 零差异**，时长/帧数无偏移。
+
+## 1. 电视端到底有没有续播能力（先查证再动手）
+从电视 `/system/product/app/MediaCenter/MediaCenter.apk` 里 `strings` 出的硬证据：
+- `CREATE TABLE bookmark (media_name TEXT, media_uri TEXT, break_time INTEGER, total_time INTEGER)`
+- provider：`com.tcl.ui_mediaCenter/.video_player.bookmark.BookMarkProvider`（**非导出**，
+  shell 账号读不了，`content query` 直接 SecurityException）
+- 关键调用串：`doBookMarkAction`、`VIDEO_PLAY__CHECK_BOOKMARK`、`checkFirstAndLastPosition`、
+  `update bookmark set break_time=`、`now bookmark slow here 111 mTheLastPosition=`
+- URI 取法：`toFileUri` → **书签键是文件的绝对路径**，所以产物放回 NAS 时路径必须稳定。
+
+结论：**「记住看到哪」是电视的事，dvpack 的责任是让它「能跳到哪」**。
+服务端另存续播书签这条对本链**不适用**（电视的书签表非导出，服务端写不进去也没必要）。
+
+## 2. 改动（`dvpack/bmff.py` + `dvpack/native.py`）
+- `bmff.top_level_layout()` / `bmff.moov_is_front()`：读顶层 box 头判定 moov 是否在 mdat 之前。
+  返回 `True/False/None`，**None = 判不出来**（没有 moov/mdat、非 ISOBMFF），
+  调用方必须区分「不满足」与「无从判断」。
+- `native.FASTSTART_FLAGS = ("-movflags", "+faststart")`，进 `native_command()`。
+- `native.classify(..., moov_front=None)`：moov 在尾 → 多一条 `fix` 理由；
+  `None` 不据此下结论（非 MP4 容器时传 None）。
+- `native.inspect()`：MP4 才查 moov 位置（非 MP4 源与本判据无关）。
+- `native.remux_native()`：复检**独立**再坐实一次 `moov_is_front(dst) is True`，
+  不满足即删产物——判据口径将来若被改动，也不会放行不能 seek 的货。
+- 复检 detail 增加 `faststart=是`。
+
+## 3. 验证（真 DV 流，非合成）
+输入是电视上那份**已真机验收**的样本（`adb pull` 自 `/sdcard/Download/`，两版：
+`tcl-dv-fixed-30s.mp4` 54,940,651B / `tcl-dv-batch-30s.mp4` 54,942,084B）。
+
+| 输入 | audit 判定 | native 结果 |
+|---|---|---|
+| `tcl-dv-batch-30s.mp4`（moov 在尾） | `fix`（moov 排在 mdat 之后） | **fixed**：moov 在头、`dvh1+dvcC`、RPU=57387B |
+| `src-pc.mkv`（MKV 源，片库真实形态） | `fix`（容器是 matroska） | **fixed**：moov 在头、`dvh1+dvcC`、RPU=57387B |
+
+逐字段比对（ffprobe）：产物 vs 已验收样本 **stream 13 项零差异 + DOVI record 完全一致**
+（P5 L7 rpu=1 el=0 bl=1 compat=0）；`dvpack init` 通过（`dvh1` + `dvcC` + hvcC 参数集 [32,33,34]）；
+时长 30.158s / 754 帧 / 音轨 eac3 30.016s —— **faststart 没引入任何时间轴偏移**。
+测试：`pytest tests/test_native.py -q` → **25 passed**（基线 19 + 新增 6）。
+
+## 4. 本轮新踩/新证的事实
+1. **真机验收样本的 moov 本来就在文件头**（`ftyp/moov/free/mdat`），而 native 工具
+   之前的产物 moov 在尾（`ftyp/free/mdat/moov`）。两者在「能不能 seek」上不是一回事——
+   之前只比对了 ffprobe 字段（19 项），**字段全同也不代表可 seek**，moov 位置是另一个维度。
+2. **faststart 不额外占磁盘**：实测输出目录峰值 53,636KB / 终值 53,656KB（ffmpeg 9.0.2）。
+   ffmpeg 文档口径是 "Run a second pass to put the index (moov atom) at the beginning"，
+   多的是一遍 IO（本地盘可忽略；NAS 上按片长线性增长）。
+3. **`+faststart` 不破坏 DV 信令**：dvcC 盒、P5 record、rpu_present=1 全部保留，
+   与不加 faststart 时的产物逐字段一致。
+4. **MKV 源不能带 `-tag:v dvh1`**：`Tag dvh1 incompatible with output codec id '172'`，
+   直接 `Could not write header`。造 MKV 测试源要写 `-tag:v hev1`。
+
+## 5. 待办 / 边界
+- **真机 seek 验证没做**：NAS（192.168.1.68 / 192.168.1.103）当前从 Mac 不可达
+  （ping 不通，终端流量仍被代理 TUN 接管），产物放不回 NAS；网络恢复后：
+  `python -m dvpack native <movie2> -o <直写NAS的目录> --limit 3`，再走
+  「媒体中心 → NAS → 播放」拖进度条 + 退出重进看是否落到原位置。
+- **书签键是绝对路径**：产物必须放回 NAS 的**固定路径**（`mirror_target` 已保持库内层级
+  与 `<名>-dv.mp4` 后缀），换路径等于换书签名，续播从零开始。
+- 字幕仍不带（`mov_text` 在这台电视上的行为没验过），不影响 seek。
+- 未 `git commit`。本轮仅动 `dvpack/bmff.py`、`dvpack/native.py`、`tests/test_native.py`。
+
+---
+
+# HANDOFF v37 (2026-11-29 11:55) — 新增 `GET /jf/probe`：坏源「能不能修」只读探测
+
+## 背景
+App 侧把「Jellyfin 读不出媒体流（0 流）」判成坏片，但**那不等于文件坏了**：
+DV / 异常 moov 这类 ffmpeg 能读、Jellyfin 读不了的源是存在的；而现网那 4 部
+Sean.Combs 是**磁盘全零**（真损坏，重封装也救不了）。两种情况在 App 侧长得一样，
+必须先探后修。
+
+## 新端点 `GET /jf/probe?src=<匿名静态流>[&id=<itemId>]`
+- 只读：只跑一次 `ffprobe`（对 http 输入只发 Range 请求，5GB 的 MKV 实测 0.6s），
+  不起 ffmpeg、不占打包锁。
+- 200 + JSON：
+  - `{"ok": true, "container": "matroska", "video_codec": "hevc", "duration": …,
+     "size": …, "audio_codec": …, "dovi": true}`
+  - `{"ok": false, "reason": "ffprobe 失败（1）：<url> — …: Invalid data found when processing input"}`
+- src 校验与 `/jf/pack` 同口径（`_valid_pack_src`，只许内网 http），防被拿去探测任意地址。
+- **凭据脱敏**：ffprobe 的报错原文带完整 URL（含 api_key），`_redact_secrets()` 把
+  `api_key=…` 换成 `api_key=***` 再返回（这串会进 App 的弹窗与遥测日志）。
+
+## 配套（App 侧 dvplay）
+`jfPlay` 对坏源改为：先调 /jf/probe → 可修就走 dvpack 重封装播放；不可修才弹
+「源损坏：无法修复」并给「从片库隐藏此片」（只隐藏本机显示，可恢复）。
+
+## 现场提醒（2026-11-29 11:55）
+Jellyfin 主机 192.168.1.68（nuc9.local）当时不在线（ping/TCP 不通、ARP 条目还在），
+App 侧表现为「Jellyfin：自动重登失败 The request timed out」。与本次改动无关，
+主机恢复即恢复。serve 由 launchd `com.dvpack.serve`（KeepAlive）托管，改代码后
+自动重载新进程，**不必手工重启**（手工 kill 会被它立刻拉起）。
+
 # HANDOFF v36 (2026-11-28 23:22) — 新增 `dvpack subcheck`：逐片中/英字幕轨体检（只读）
 
 ## 一句话结论
@@ -3645,3 +4302,62 @@ E02 的包**已经完整且可播**，DV 信令全对；此前「打不开 / 只
   ③ serve 日志无 `Request timed out`。
 - 若仍卡：先把 Mac 与 ATV 都切到 5GHz 再测，排除吞吐因素。
 - 之后提交本轮未提交改动（serve/jfpack/remux/bmff + tests + 本段）。
+
+---
+
+## v74（2026-11-29）真片库重封装真跑：出片搬上 NUC9、就地替换、字幕口径
+
+### 一句话
+`dvpack native` 第一次在**真实片库**（65 部 / 376.9GB）上跑完：NUC9 上就地修好 **27 部**，
+零失败；剩下 26 部按原因分流（16 部待字幕验证、10 部 Profile 8 被工具主动拒绝）。
+
+### NUC9 到底是什么（此前两份文档记录打架，这次定死了）
+- `192.168.1.68` = **Windows** NUC，不是 Linux：`OpenSSH_for_Windows 9.5`（22 端口），
+  NetBIOS `DH-NUC9`，工作组 `WORKGROUP`，`net share` 实测共享：`movie2` = **`D:\movie`**。
+- 机器上已有：`C:\Python314`（+3.12/3.13）、Docker Desktop、Node.js、**D 盘只剩 57GB**（C 盘只剩 4.3GB）。
+- **没有** ffmpeg/ffprobe；两样都是当天补的，且走的都不是 GitHub：
+  - ffmpeg：`pip install imageio-ffmpeg`（自带 `ffmpeg-win-x86_64-v9.0.2.exe`，105MB，PyPI 直取）；
+  - ffprobe：`npm i @ffprobe-installer/ffprobe --registry=https://registry.npmmirror.com`
+    （二进制**打包在 tarball 里**，7 秒下完；直连 gyan.dev / GitHub 只有 17KB/s，别试）。
+  - `dovi_tool.exe` 仓库 `tools/bin/` 自带（2.3.4）。
+
+### 新增脚本 `scripts/nuc9-fix-inplace.py`（就地替换）
+`native` 的产物默认落独立目录，但 **53 部产物要 314GB，D 盘只剩 57GB → 放不下**。
+就地替换的峰值占用 = 一部片（最大 18.4GB），放得下。三道闸，缺一不换：
+1. `dvpack native` 自检（dvcC + 带内 RPU，不过它自己删产物并报 verify-fail）；
+2. **内容量等价校验**：流数 / 音轨数 / 视频编码与分辨率 / 时长 / 体积比（±5%）必须一致；
+3. 换的动作：原片先改 `<原名>.orig` → 产物改名顶替原路径 → 删 `.orig`，异常自动回滚。
+文件名与路径**完全不变** → 电视书签键（绝对路径 `toFileUri`，片库里还有 `*.archos.resume.xml`）不受影响。
+
+实测：单部 23~106 秒，27 部 `ok=26 / fail=0`（第 27 部是同一轮的 --limit 1 试跑）。
+
+### 改了 `native_command` 的轨道映射（`dvpack/native.py`）
+- 视频**只搬第 1 路**：有发行组把封面塞成第 2 路 `mjpeg`，一起搬会被 `-tag:v dvh1` 误标成 DV 视频流；
+- 音轨**全搬**（`-map 0:a?`）：多音轨片源里第 2/3 条是 2ch 降混，丢掉就是丢内容；
+- 字幕：源字幕**全是文本**时一起搬，MP4 里转 `-c:s mov_text`；图像字幕（pgssub/dvdsub）MP4 装不下，不搬。
+  ⚠️ 电视读 MP4 里 mov_text 的行为**尚未在这台电视上实测**，样片已放 `movie2/_dv/` 待真机确认。
+  （新增 3 条测试：文本字幕带、图像字幕不带、音轨全搬。`tests/test_native.py` 42 passed。）
+
+### 片库实况（audit：65 个文件 → fix 53 / skip 10 / error 2）
+- **skip 10**：`Physical.S03` 那批是 HDR10+ 非 DV，判定正确，不该进这条链；
+- **error 2**：Sean Combs S01E02/E03 **文件头 8 字节全 0**（体积还在，5.9GB / 4.7GB）→ 拷贝损坏，
+  重封装救不了，要重新下载；
+- **fix 53** 里 10 部是 **Profile 8**（Azrael / Louis.Armstrongs / Our.Great.National.Parks E05 /
+  Taylor Swift ×6 / Top Guns）：dvpack **主动拒绝**（P8→P5 没在这台电视上验收过，不猜），产物自删、原片不动。
+
+### 踩过的坑（写下来省得再踩）
+- **Windows OpenSSH 的子进程会随会话死**：`cmd /c start /b` 和直接 exec 都不行，
+  长任务必须 `schtasks /create` + `/run` 脱离会话；`.ps1` 上传必须**带 UTF-8 BOM**，
+  否则 PowerShell 5.1 按 ANSI 读中文注释直接解析失败；
+- **NUC 上别用 gyan.dev / GitHub 下载**（17KB/s），PyPI 与 npmmirror 都是秒级；
+- **`macOS mount_smbfs` 吃不下这套凭据**：用户名含 `@`（`qm0819@hotmail.com`）、
+  密码也含 `@` → URL 解析失败，`~/.nsmbrc` 与 `~/Library/Preferences/nsmb.conf` 都不生效，
+  `-N` 直接「Authentication error」。**Python `smbclient` 一次就通**——要读 NAS 就别硬怼 mount_smbfs。
+
+### 待办
+- 电视真机确认：媒体中心 → NAS `192.168.1.68/movie2` → 播已修的片子（DV 徽标 / 颜色 / 进度条），
+  再播 `movie2/_dv/True.Haunting.S01E02…-dv.mp4`（带 43 条 mov_text 字幕）确认字幕不炸；
+- 字幕验证通过 → 把剩下 16 部带字幕的 P5 片就地替换；
+- 10 部 Profile 8：另做 RPU reshape 口径（`dvpack dvmeta reshape` / `dovi_tool -m 5`）；
+- Sean Combs 两集：重新下载；
+- `D:\movie\_dv` 里那 4 个样片（≈19GB）验完可以删。
