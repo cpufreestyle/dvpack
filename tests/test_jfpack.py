@@ -204,6 +204,12 @@ def pack_site(tmp_path: Path, monkeypatch):
         serve_module.HlsRequestHandler, "_spawn_online_subs",
         lambda self, src, item_id, out_dir: None,
     )
+    # 磁盘闸替身: _ensure_disk_room 读宿主机真实剩余空间, 而这道闸是 24GB
+    # (见 serve.py 的现场记录)。测试机只剩 16.65GB 时, "seconds 夹取"这种
+    # 与磁盘毫无关系的用例会集体变成 507 —— 同一份代码在空闲机器上是绿的。
+    # 路由用例只验参数与状态码, 磁盘余量不该进判据: 这里固定"盘无限大"。
+    # 507 那条闸另有 test_pack_refuses_when_disk_is_short 单独覆盖。
+    monkeypatch.setattr(serve_module, "MIN_FREE_BYTES", 0)
     httpd = serve(root, 0)
     httpd.daemon_threads = True
     thread = _serve_in_thread(httpd)
@@ -269,6 +275,19 @@ def test_seconds_are_clamped(pack_site, requested, expected):
     resp, _ = _get(port, f"/jf/pack?src={PRIVATE_SRC}&id=e01&seconds={requested}")
     assert resp.status == 302
     assert calls[-1]["seconds"] == expected
+
+
+def test_pack_refuses_when_disk_is_short(pack_site, monkeypatch):
+    u"""盘不够就不打包, 回 507, 而不是硬写把 playlist 冲空。
+
+    这道闸有现场依据(serve.py 里 2026-10-18 那条注释: 15G 可用仍连挂)。
+    本用例显式请求"比可用空间还大的门槛", 所以不依赖宿主机真实余量。
+    """
+    port, _, calls = pack_site
+    monkeypatch.setattr(serve_module, "MIN_FREE_BYTES", 1 << 62)
+    resp, _ = _get(port, f"/jf/pack?src={PRIVATE_SRC}&id=e01&seconds=6")
+    assert resp.status == 507
+    assert calls == [], u"盘不够时不该调用 pack_source"
 
 
 def test_fingerprint_file_has_no_api_key(pack_site):

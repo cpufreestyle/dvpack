@@ -14,6 +14,12 @@ from unittest import mock
 
 import pytest
 
+NEEDS_SUBFETCH = pytest.mark.skipif(
+    not (__import__("pathlib").Path(__file__).resolve().parents[1]
+         / "tools" / "subfetch.py").exists(),
+    reason="tools/subfetch.py 被 .gitignore:1 排除, 只在整目录部署里存在",
+)
+
 from dvpack import subsource
 from dvpack.subsource import (
     CACHE,
@@ -161,6 +167,7 @@ class TestResolveLocal:
         assert res.level == CACHE
 
 
+@NEEDS_SUBFETCH
 class TestFetchOnline:
     def _run_factory(self, out_dir: Path, langs=("zh", "en")):
         def run(cmd, **kwargs):

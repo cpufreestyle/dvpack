@@ -18,6 +18,11 @@ from pathlib import Path
 
 import pytest
 
+NEEDS_POSIX_BASH = pytest.mark.skipif(
+    __import__("shutil").which("bash") is None or __import__("os").name == "nt",
+    reason="dvassert.sh 用 /usr/bin:/bin 瘦 PATH 模拟缺工具; Windows 的 bash 不解释这种路径",
+)
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "dvassert.sh"
 
@@ -42,12 +47,14 @@ def _run(args=(), env=None, cwd=ROOT):
 class TestMissingTools:
     """tools/bin 与 PATH 双双缺失：必须逐条点名，而不是崩在 set -u 上。"""
 
+    @NEEDS_POSIX_BASH
     def test_reports_each_missing_tool(self):
         proc = _run(env=BARE_ENV)
         out = proc.stdout + proc.stderr
         for tool in ("ffmpeg", "ffprobe", "dovi_tool", "mp4dump"):
             assert f"missing tool: {tool}" in out, out
 
+    @NEEDS_POSIX_BASH
     def test_exits_2_not_a_bash_crash(self):
         """rc=2 是脚本约定的「工具没装」；rc=1 说明崩在别处（2026-10-07 的 bug）。"""
         proc = _run(env=BARE_ENV)
@@ -84,6 +91,7 @@ class TestUnreachableMaster:
         text = SCRIPT.read_text(encoding="utf-8")
         assert "http://127.0.0.1:8899/master.m3u8" in text
 
+    @NEEDS_POSIX_BASH
     def test_script_is_bash_syntax_clean(self):
         proc = subprocess.run(
             ["bash", "-n", str(SCRIPT)], capture_output=True, text=True, timeout=30,

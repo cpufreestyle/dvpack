@@ -7,6 +7,17 @@ import stat
 
 import pytest
 
+NEEDS_SUBFETCH = pytest.mark.skipif(
+    not (__import__("pathlib").Path(__file__).resolve().parents[1]
+         / "tools" / "subfetch.py").exists(),
+    reason="tools/subfetch.py 被 .gitignore:1 排除, 只在整目录部署里存在",
+)
+
+POSIX_ONLY = pytest.mark.skipif(
+    __import__("os").name == "nt",
+    reason="Windows 的 chmod 只映射读写位, 0600 会读成 0666",
+)
+
 from dvpack.__main__ import main
 
 
@@ -18,6 +29,7 @@ def cfg(tmp_path, monkeypatch):
     return path
 
 
+@POSIX_ONLY
 def test_init_writes_skeleton_with_600(cfg, capsys):
     assert main(["config", "--init"]) == 0
     assert cfg.is_file()
@@ -34,6 +46,7 @@ def test_init_twice_keeps_existing_key(cfg, capsys):
     assert json.loads(cfg.read_text(encoding="utf-8"))["opensubtitles_key"] == "KEEPME"
 
 
+@POSIX_ONLY
 def test_os_key_writes_and_masks_output(cfg, capsys):
     key = "4kQhoCbBVA1b2AizgiGpDQKb9V7qR9U"
     assert main(["config", "--os-key", key]) == 0
@@ -71,6 +84,7 @@ def test_missing_config_hints_init(cfg, capsys):
     assert "--init" in out
 
 
+@NEEDS_SUBFETCH
 def test_fallback_precedence_matches_repo_impl(cfg, monkeypatch):
     from dvpack import configcmd
     assert configcmd._api() is not configcmd._FallbackConfig

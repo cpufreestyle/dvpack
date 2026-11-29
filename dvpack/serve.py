@@ -276,12 +276,24 @@ def _pid_alive_nt(pid: int) -> bool:
     其余（87 ERROR_INVALID_PARAMETER 等）=查无此进程。
     """
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    SYNCHRONIZE = 0x00100000
+    WAIT_TIMEOUT_MS = 0
+    WAIT_OBJECT_0 = 0x0
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if handle:
+    # **必须带 SYNCHRONIZE**: 只用 QUERY_LIMITED 时, 已退出但内核对象还没
+    # 回收的进程照样给一个有效句柄(实测 OpenProcess 返回非 0、err=0),
+    # 于是"拿到句柄 = 活着"的写法把死进程判成活 —— 死 pid 的临时目录
+    # 就永远清不掉。带上 SYNCHRONIZE 才能等它的 signaled 状态。
+    handle = kernel32.OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid)
+    if not handle:
+        # ERROR_ACCESS_DENIED(5)=进程在, 只是打不开(权限不够) -> 算活
+        return ctypes.get_last_error() == 5
+    try:
+        # WaitForSingleObject 立刻返回 0 = 已退出; 258(WAIT_TIMEOUT)=还在跑
+        return kernel32.WaitForSingleObject(handle, WAIT_TIMEOUT_MS) != WAIT_OBJECT_0
+    finally:
         kernel32.CloseHandle(handle)
-        return True
-    return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED
 
 
 def _sweep_stale_swaps(parent: Path) -> int:

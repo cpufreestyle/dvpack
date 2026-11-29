@@ -73,10 +73,21 @@ def _fetch(url: str, rng: str | None = None):
 
 
 def test_http_source_is_rewritten_to_relay():
+    u"""macOS 必须走中继; Windows 必须直连。
+
+    中继是为绕 macOS 的本地网络隐私(TCC)而生的。relay.py 里
+    `if os.name == "nt": return src` 写得明白 —— Windows 没有 TCC,
+    多一跳 curl.exe 只是白费。这条曾经无条件要求 127.0.0.1, 在 Windows
+    上必红; 现在按平台分两支, 两边都钉住。
+    """
+    import os
+
     original = "http://192.168.1.68:8096/a.mkv?static=true&api_key=x"
     rewritten = ffmpeg_visible_source(original)
+    if os.name == "nt":
+        assert rewritten == original, u"Windows 应当直连, 不该多一跳中继"
+        return
     assert rewritten.startswith("http://127.0.0.1:")
-    assert "/u?" in rewritten
     assert "/u?u=" in rewritten
     from urllib.parse import parse_qs, quote
 
@@ -117,6 +128,12 @@ def test_relay_missing_u_gets_400():
     assert resp.status == 400
 
 
+needs_relay = pytest.mark.skipif(
+    __import__("os").name == "nt",
+    reason="Windows 不启用回环中继（无 TCC），见 relay.py 的 nt 分支",
+)
+
+@needs_relay
 def test_relay_follows_redirects_without_exposing_location(upstream):
     """上游 3xx 必须由中继续跳，且不能把 Location 透给 ffmpeg。
 
@@ -130,6 +147,7 @@ def test_relay_follows_redirects_without_exposing_location(upstream):
     assert resp.getheader("Location") is None
 
 
+@needs_relay
 def test_relay_reports_dead_upstream_as_502_with_reason():
     """上游连不上必须回 502 且带原因，而不是掐断连接让客户端见 http 000。"""
     resp, body = _fetch(ffmpeg_visible_source("http://127.0.0.1:1/nothing-here"))

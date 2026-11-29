@@ -23,6 +23,11 @@ from urllib.parse import urlsplit
 
 import pytest
 
+APPLE_ONLY = pytest.mark.skipif(
+    __import__("os").name != "posix" or not __import__("os").path.exists("/usr/bin/curl"),
+    reason="断言的是 Apple 自带 /usr/bin/curl; 其它平台没有这个前提",
+)
+
 from dvpack.relay import (
     CURL,
     HEADER_TIMEOUT,
@@ -147,6 +152,7 @@ class TestConstants:
         for name in ("content-type", "content-length", "content-range", "accept-ranges"):
             assert name in _PASSTHROUGH, name
 
+    @APPLE_ONLY
     def test_curl_is_the_apple_platform_binary(self):
         """"homebrew curl 同样被 TCC 挡，必须固定系统那份。"""
         assert str(CURL).startswith("/usr/bin/")

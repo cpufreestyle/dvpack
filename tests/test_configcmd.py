@@ -18,6 +18,17 @@ from pathlib import Path
 
 import pytest
 
+NEEDS_SUBFETCH = pytest.mark.skipif(
+    not (__import__("pathlib").Path(__file__).resolve().parents[1]
+         / "tools" / "subfetch.py").exists(),
+    reason="tools/subfetch.py 被 .gitignore:1 排除, 只在整目录部署里存在",
+)
+
+POSIX_ONLY = pytest.mark.skipif(
+    __import__("os").name == "nt",
+    reason="Windows 的 chmod 只映射读写位, 0600 会读成 0666",
+)
+
 from dvpack import configcmd
 from dvpack.configcmd import SKELETON, _FallbackConfig, _mask, _write_config
 
@@ -52,6 +63,7 @@ class TestWriteConfig:
         assert target.is_file()
         assert json.loads(target.read_text(encoding="utf-8")) == {"opensubtitles_key": ""}
 
+    @POSIX_ONLY
     def test_mode_is_600(self, tmp_path):
         target = tmp_path / "config.json"
         _write_config(target, {"opensubtitles_key": "K"})
@@ -69,6 +81,7 @@ class TestWriteConfig:
         _write_config(target, {"说明": "中文值"})
         assert "中文值" in target.read_text(encoding="utf-8")
 
+    @POSIX_ONLY
     def test_rewrite_restores_600(self, tmp_path):
         """重写已有文件后权限仍须是 600（chmod 在 write 之后显式调）。"""
         target = tmp_path / "config.json"
@@ -129,6 +142,7 @@ class TestFallbackEquivalence:
 
 
 class TestApiResolution:
+    @NEEDS_SUBFETCH
     def test_repo_api_is_subfetch_when_present(self):
         """仓库布局下优先加载 tools/subfetch.py（同一份解析，不两套口径）。"""
         assert configcmd._api() is not _FallbackConfig
