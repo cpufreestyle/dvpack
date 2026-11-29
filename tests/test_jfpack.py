@@ -595,3 +595,17 @@ def test_touch_active_pack_refreshes_playlist_mtime(tmp_path: Path):
     _touch_active_pack(str(pack / "subs" / "en.m3u8"))
     _touch_active_pack(str(tmp_path / "plain.m3u8"))
     assert playlist.stat().st_mtime == stamp
+
+
+def test_loopback_src_is_rejected_by_default(monkeypatch):
+    """回环默认不放行（SSRF 闸）：127.0.0.1 不算私网。"""
+    monkeypatch.delenv("DVPACK_ALLOW_LOOPBACK_SRC", raising=False)
+    _patch_resolver(monkeypatch, ["127.0.0.1"])
+    assert not _valid_pack_src("http://127.0.0.1:8096/Videos/a/stream.mkv")
+
+
+def test_loopback_src_allowed_when_serve_shares_host_with_jellyfin(monkeypatch):
+    """serve 与 Jellyfin 同机（serve 搬去 NUC9、源走 127.0.0.1:8096）时显式放行。"""
+    monkeypatch.setenv("DVPACK_ALLOW_LOOPBACK_SRC", "1")
+    _patch_resolver(monkeypatch, ["127.0.0.1"])
+    assert _valid_pack_src("http://127.0.0.1:8096/Videos/a/stream.mkv")

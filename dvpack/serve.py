@@ -34,7 +34,7 @@ from urllib.parse import parse_qs, urlsplit
 from .jfpack import JfPackError, pack_source
 from .bmff import init_stream_compatible
 from .p5 import ResignError
-from .probe import NotProbeable
+from .probe import NotProbeable, ffprobe_json, parse_probe_json
 from .remux import FFMPEG, VIDEO_AUDIO_MAPS, VIDEO_ONLY_MAPS, RemuxError
 from .speed import SpeedRegistry
 from .tools import require, robust_rmtree
@@ -56,6 +56,23 @@ FULL, PARTIAL, UNSATISFIABLE = "full", "partial", "unsatisfiable"
 # （Docker）里、容器是 mkv、AVPlayer 不认——由这个端点现打现取。
 JFPACK_PATH = "/jf/pack"
 JFPURGE_PATH = "/jf/purge"
+#: 坏源探测：GET /jf/probe?src=<匿名静态流>[&id=<itemId>]
+#:
+#: App 侧判「0 流坏片」只是 **Jellyfin 的解析器**读不出流，不等于文件真坏了：
+#: DV / 异常 moov 这类 ffmpeg 能读、Jellyfin 读不了的源是存在的。所以坏源先探
+#: 后修：ffprobe 直读 src（http 输入只发 Range 请求，5GB 的 MKV 实测 0.6s），
+#: 回答「能不能重新封装」。ok=false 的绝大多数是全零/截断文件——重封装救不了，
+#: 只能重新下载，App 据此提示并允许用户隐藏。
+JFPROBE_PATH = "/jf/probe"
+
+
+def _redact_secrets(text: str) -> str:
+    """把探测错误里的 api_key 等凭据抹掉再回给客户端。
+
+    ffprobe 的报错原文带完整 URL（含 api_key）；这段会进 App 的弹窗与遥测日志，
+    不能把密钥原样抛出去。
+    """
+    return re.sub(r"(api_key=)[^&\s\"']+", r"\1***", text)
 #: 只读诊断端点：把每个客户端的实测吞吐与当前窗口回给运维/客户端。
 SPEED_PATH = "/__speed"
 # /jf/poster：Jellyfin 侧无 Primary 海报图的条目（现场 5 部）由 serve 从
@@ -928,7 +945,21 @@ def _pack_playable(out_dir: Path, src: str) -> bool:
 # 24GB 而不是 12GB：单部 4K DV 全片包实测 4.4~7.7G、最坏 15G，且全局并发
 # 2 路全片 + 秒开包同时写盘。闸小于单包最坏体积时，pack 放一半 ENOSPC、
 # playlist 冲空——2026-10-18 现场（15G 可用仍连挂）就是这么来的。
-MIN_FREE_BYTES = 24 * 1024 ** 3
+# 可用环境变量 DVPACK_MIN_FREE_GB 覆盖（默认仍是 24GB）：
+# 盘本来就紧张、只想打**秒开预览包**（体积小一个量级）时，把闸调低；
+# 全片包仍建议留足 24GB，否则中途 ENOSPC。
+def _min_free_bytes() -> int:
+    raw = os.environ.get("DVPACK_MIN_FREE_GB", "").strip()
+    if not raw:
+        return 24 * 1024 ** 3
+    try:
+        gb = float(raw)
+    except ValueError:
+        return 24 * 1024 ** 3
+    return max(1, int(gb * 1024 ** 3))
+
+
+MIN_FREE_BYTES = _min_free_bytes()
 
 
 def _free_bytes(path: Path) -> float:
@@ -1167,6 +1198,9 @@ class HlsRequestHandler(SimpleHTTPRequestHandler):
             return
         if path == JFPOSTER_PATH:
             self._jf_poster()
+            return
+        if path == JFPROBE_PATH:
+            self._jf_probe()
             return
         if path == JFPURGE_PATH:
             self._jf_purge()
@@ -1500,6 +1534,57 @@ class HlsRequestHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+
+    def _jf_probe(self) -> None:
+        """坏源探测：GET /jf/probe?src=<匿名静态流>[&id=<itemId>]。
+
+        只读：不起 ffmpeg、只跑一次 ffprobe（对 http 输入只发 Range 请求，
+        局域网 5GB 的 MKV 实测 0.6s 完成），所以 App 可以在点片前先问一句
+        「这个源能不能修」，再决定是走重封装播放还是告诉用户重新下载。
+
+        响应（200，JSON）：
+          {"ok": true,  "container": "matroska", "video_codec": "hevc",
+           "duration": 3600.0, "size": ..., "dovi": true}
+          {"ok": false, "reason": "ffprobe 失败：..."}
+        """
+        query = parse_qs(urlsplit(self.path).query)
+        src = (query.get("src") or [""])[0]
+        item_id = (query.get("id") or [""])[0]
+        if not _valid_pack_src(src):
+            # 与 /jf/pack 同一口径：只允许内网 http 地址，防止被拿去探测任意地址。
+            self.send_error(400, "src must be a private-network http url")
+            return
+        try:
+            raw = ffprobe_json(src)
+            info = parse_probe_json(raw, Path(src))
+        except NotProbeable as exc:
+            self._send_probe_json({"ok": False, "id": item_id,
+                                   "reason": _redact_secrets(str(exc))})
+            return
+        except Exception as exc:  # noqa: BLE001 —— 探测异常一律按「不可修」回
+            self._send_probe_json({"ok": False, "id": item_id,
+                                   "reason": _redact_secrets("探测异常：%s" % (exc,))})
+            return
+        self._send_probe_json({
+            "ok": True,
+            "id": item_id,
+            "container": info.format_name,
+            "video_codec": info.video.codec,
+            "width": int(info.video.width),
+            "height": int(info.video.height),
+            "duration": round(float(info.duration), 1),
+            "size": int(info.size),
+            "audio_codec": info.audio_codec,
+            "dovi": info.dovi is not None,
+        })
+
+    def _send_probe_json(self, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def _jf_purge(self) -> None:
         """App 删远端影片后联动删本机 pack 缓存：GET /jf/purge?id=<itemId>。
@@ -1874,12 +1959,24 @@ def stream_file(handle, sink, remaining: int, *, chunk: int = 256 * 1024) -> int
     return sent
 
 
+def _loopback_src_allowed() -> bool:
+    """是否放行回环地址（127.0.0.0/8）做 /jf/pack 的 src。
+
+    默认**不放行**：这个校验兼做 SSRF 闸（src 是客户端给的、服务端代抓）。
+    但把 serve 搬到**与 Jellyfin 同机**（serve 跑在 NUC9、源走 127.0.0.1:8096）时，
+    127.0.0.1 天然就是私网，必须显式开：`DVPACK_ALLOW_LOOPBACK_SRC=1`。
+    """
+    return os.environ.get("DVPACK_ALLOW_LOOPBACK_SRC", "").strip().lower() in ("1", "true", "yes")
+
+
 def _is_private_ipv4(address: str) -> bool:
     """RFC1918 私网判定：10/8、172.16/12、192.168/16。
 
     不能直接用 `ipaddress.is_private`——标准库里 198.18.0.0/15（基准测试段）
     也算 private，而那正是一众 TUN 代理（Surge/Clash 一类）的默认网卡地址，
     拿它喂给电视等于把不可达地址打印出去。
+
+    回环 127/8 默认也算非私网（见 _loopback_src_allowed）：同机部署时用环境变量显式开。
     """
     parts = address.split(".")
     if len(parts) != 4 or not all(part.isdigit() for part in parts):
@@ -1887,6 +1984,8 @@ def _is_private_ipv4(address: str) -> bool:
     first, second = int(parts[0]), int(parts[1])
     if not (0 <= first <= 255 and 0 <= second <= 255):
         return False
+    if first == 127 and _loopback_src_allowed():
+        return True
     if first == 10:
         return True
     if first == 172 and 16 <= second <= 31:
