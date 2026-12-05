@@ -98,22 +98,40 @@ wanted = {lang for lang, _ in subs.BILINGUAL_TRACKS}
 > ⚠️ **另一会话可能继续调整这些接口**。若再出现 `BILINGUAL_TRACKS` 或 `name=` 相关的
 > ValueError/TypeError，是同一处未收尾的活，不是新问题。
 
-## 4. NUC9 部署包已重打（含 `/jf/subs`）
+## 4. NUC9 部署包已重打
 
-`_out/nuc9-deploy/dvpack-nuc9.zip`（367MB / 127 文件），**旧版（17:34）不含**：
-`nuc9-serve.ps1`、`nuc9-fix-inplace.py`、Jellyfin 自愈脚本、serve.py 的两个环境变量、`/jf/subs`。
+**12-05 再打一次（基线 `ca9d942`）**：`_out/nuc9-deploy/dvpack-nuc9.zip`
+= **369MB / 181 文件**，用 `git archive HEAD` 生成（工作树干净，不带临时物）。
 
-已做**独立解包自检**：解到干净目录后 `dvpack resume` 正常、`JFSUBS_PATH` 在包内、
-两个环境变量在包内、16 个脚本齐全。
+比 11-29 那版（367MB / 127 文件）多出：
+- **`/jf/img` 海报墙代理**（`6380b1d` 海报墙供给链，一墙从 14.7MB 降到 ~3.1MB）
+- **`BILINGUAL_TRACKS` 三元组 + `name=` 的接口修复**（`b0dc456` 在线字幕腿残轨修复）
+- `dvpack/poster.py`、包内测试套件（自检时跑过 `tests/test_native.py` + `tests/test_serve.py`）
 
-## 5. 未提交清单（本轮）
+自检结果（解到 `/tmp/qwenwork/pkg5` 后独立跑）：
+- `tests/test_native.py` + `tests/test_serve.py` → **170 passed**
+- serve.py 校验：`/jf/subs` ✅ `/jf/img` ✅ 三元组修复 ✅ 两个环境变量 ✅
+- `dvpack resume` 判定正确：moov 前置/在尾分别识别，文案已是纠错版
+  （"本地播放实测不影响续播"），h264 源被老实判 `skip`
 
-- `dvpack/serve.py` —— 上面第 3 节的两处一致性修复（**与 v47 的字幕改动混在同一文件**）
-- `tests/test_jfpack.py` —— 两个桩的签名对齐
-- `_out/nuc9-deploy/dvpack-nuc9.zip` —— 重打的部署包（`_out/` 已 gitignore）
-- `_scratch/serve.py.bak-before-subs-fix` —— 修 serve.py 前的备份（可删）
+旧包 `dvpack-nuc9.prev.zip`（367MB）保留作回退；本次生成的中间产物 `pre-v3.zip`
+（95 文件，早期残缺版）已清。**部署前须知**：本包仍未上机——`.68:8899` 关闭、SSH 三账号仍拒。
 
-dvplay / tcl-q10g-tv-opt 侧本轮**未改代码**。
+## 5. 提交状态（12-05 收口）
+
+本轮三仓库**全部已提交并推送**：
+
+- **dvpack** `fix/lan-address`：`ca9d942`（本段 + v45 快照对齐实况）、以及此前另一会话的
+  `05bb65f` / `b0dc456` / `4af467e`（字幕线）。工作树干净。
+  ⚠️ 我原来的磁盘清理段与前一条 subs-put 段**同为 v48**，已把前者改判 **v49**。
+- **dvplay** `main`：`d9a961c`（磁盘清理 + 共存核实）、`9a9129f`
+  （**代为入库** 11-29 留在工作树未提交的字幕代码，入库前已验模拟器 `BUILD SUCCEEDED`）。
+  我的续播四处改动在更早的 `0a4a93d`。
+- **tcl-q10g-tv-opt** `main`：`7cc1555`（**代为入库**另一会话的 12-05 电视侧实况，
+  含 movie2 卡片已重加、DV 徽标亮起、内嵌字幕不可选）。
+
+「代为入库」的两处我都在 commit message 里写明了作者不是本会话，并且各自先做了
+正确性前置（dvplay 编译验证 / tv-opt 敏感信息扫描）。
 
 ---
 
@@ -233,16 +251,14 @@ App 走 Jellyfin 直连流时字幕没有 .vtt 可用，只能自己找。实测
    （真实浏览路径 + HOME 协议的续播验收）；顺带验同名外挂 SRT 是否显示
 5. Mac 上的 serve 停掉（launchd `com.dvpack.serve`）→ Mac 彻底不在这条链路上
 
-## 4. 提交状态（12-05 复核）
+## 4. 提交状态（12-05 已收口，三仓库全部同步 GitHub）
 
-- **dvpack**：已全部提交（含 v48/v49 两条交接线与我的两处接口修复）。
-  ⚠️ 标题曾撞号：另一会话的 subs-put 段与我的磁盘清理段都写 v48 → **后者已改判 v49**。
-  当前分支 `fix/lan-address` **ahead 2 未推送**
-- **dvplay**：我的续播四处改动在 `0a4a93d`；磁盘清理交接单列在 `d9a961c`。
-  工作树仍剩**另一会话的字幕改动**（`ContentView/JellyfinClient/PlayerModel` + 4 段字幕交接），**我没提交也不该提交**
-- **tcl-q10g-tv-opt**：工作树 `docs/HANDOFF.md` 的改动是**另一会话的 12-05 验收记录**
-  （movie2 重添加 / 字幕不可选 / 27 部就地重封装），我未提交它
-- 部署包 `_out/nuc9-deploy/dvpack-nuc9.zip`（367MB，已含 `/jf/subs` 与全部脚本；**还没打到 NUC9**）
+- **dvpack** `fix/lan-address`：已提交并推送（我的磁盘清理线判为 **v49**，因与 subs-put 段撞 v48；
+  `ca9d942`）。⚠️ 本文件有**两套版本编号**，按日期定位。
+- **dvplay** `main`：续播四处改动 `0a4a93d` + 磁盘清理交接 `d9a961c` + 代为入库的字幕代码 `9a9129f`。
+- **tcl-q10g-tv-opt** `main`：代为入库的 12-05 电视侧实况 `7cc1555`。
+- 部署包 `_out/nuc9-deploy/dvpack-nuc9.zip`（**369MB / 181 文件，基线 `ca9d942`**，
+  含 `/jf/subs` + `/jf/img` 海报墙 + 接口修复；解包自检 170 passed）——**还没打到 NUC9**
 
 ---
 
