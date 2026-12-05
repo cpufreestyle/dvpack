@@ -36,7 +36,7 @@ level: jellyfin+cache | en: 源 1 条(48B) → 缓存 2 条(113B) 胜出
   `9f9b3fe7…` 只有 zh 32073B + en 48B（1 条）→ 是**重新导入后新媒体源自带的外挂字幕残缺**，
   不是 dvpack 打包器的锅。
 
-# HANDOFF v48 (2026-11-29 21:05) — 磁盘清理（24Gi→84Gi）；打包缓存清空；修 `/jf/pack` 崩溃；部署包重打
+# HANDOFF v49 (2026-11-29 21:05，版本与前一条 v48 撞号，本条为磁盘清理线) — 磁盘清理（24Gi→84Gi）；打包缓存清空；修 `/jf/pack` 崩溃；部署包重打
 
 ## 一句话结论
 本机磁盘曾只剩 24Gi（98%）。清掉可重建的构建产物与打包缓存后回到 **84Gi**。
@@ -173,14 +173,18 @@ App 走 Jellyfin 直连流时字幕没有 .vtt 可用，只能自己找。实测
 > 这是**跨仓库**的接手快照。三条链的详细记录在各自仓库：
 > 本仓库（dvpack）见 v37~v44；`cpufreestyle/dvplay` 见 2026-11-29 16:30/17:20 段；
 > `cpufreestyle/tcl-q10g-tv-opt` 见 `docs/HANDOFF.md` §3.7 与「当前进度」表。
+>
+> ⚠️ **本文件有两套版本编号**：主系列 `# HANDOFF vNN`（到 v49）与 NUC9 实跑那批
+> `## v7x`（v74 是就地替换真跑 27 部那段）。文档里还有历史重号（v37、v35 各两次）。
+> **按日期而非编号定位**最新的段落。
 
 ## 0. 三条链的现状
 
 | 链 | 目标 | 现状 |
 |---|---|---|
-| **A. 电视原生媒体中心**（TCL Q10G，192.168.1.16） | DV 徽标 + 断点续播 | 重封装链路齐了（faststart / DV 信令 / 稳定路径 / 空间预检 / `dvpack resume` / 两个验收脚本）。**续播的真机根因已定位**：电视只在**切后台（HOME）**时写书签，BACK 不写。真实 NAS 浏览路径待复验（卡片已丢） |
+| **A. 电视原生媒体中心**（TCL Q10G，192.168.1.16） | DV 徽标 + 断点续播 | 重封装链路齐了（faststart / DV 信令 / 稳定路径 / 空间预检 / `dvpack resume` / 两个验收脚本）。**续播的真机根因已定位**：电视只在**切后台（HOME）**时写书签，BACK 不写。<br>**12-05 更新**：movie2 卡片已重新添加成功（`.68` →「选择空间」→ `movie2`，可浏览播放）；从 `movie2/_dv/` 播带字幕样片 **DV 徽标已亮起**（用户确认），但**内嵌字幕在原生播放器上不可选** → 已补同名 SRT，外挂显示待重开验证。**HOME 协议下的 NAS 真实路径续播仍未复验** |
 | **B. Apple TV dvplay** | 进媒体库直接播上次断点 | **已实现并真机验通**：`继续观看` 排 → 点进去 `seek 66.7s`。根因是那一排只看 Jellyfin 进度，而我们的播放不经 Jellyfin session → 改成本地续播存档兜底 |
-| **C. NUC9 出片/打包** | 缓存与 serve 搬去 NUC9 | 代码前置已备好（磁盘闸可配、回环 src 可放行、一键部署脚本）；**执行卡在 NUC9 凭据** |
+| **C. NUC9 出片/打包** | 缓存与 serve 搬去 NUC9 | **出片这一半已完成**：`dvpack native` 在真实片库（65 部 / 376.9GB）就地修好 **27 部**（`ok=26 / fail=0`，单部 23~106 秒），详见本文件 **`## v74`** 段（另一套编号）。<br>**serve 这一半未动**：`.68:8899` 仍关闭、SSH 三账号仍 Permission denied → 缓存与 serve 仍在 Mac 上，`dvpack-nuc9.zip` 待上机 |
 
 ## 1. 已定论的事实（都有实测证据，别再重推）
 
@@ -204,14 +208,20 @@ App 走 Jellyfin 直连流时字幕没有 .vtt 可用，只能自己找。实测
    全量处理只能**就地替换**（`scripts/nuc9-fix-inplace.py`：产物落临时目录 → 三道闸校验
    → 原片改名 `.orig` → 产物改名回原路径 → 删 `.orig`；**路径不变 → 电视书签不断**）。
    `nuc9-native.ps1/.sh` 是独立产物目录那条路的通用实现，本机别用它跑全量。
+10. **原生媒体中心不选 DV MP4 的内嵌字幕轨**（12-05 实测）：从 `movie2/_dv/` 播重封装样片，
+    **DV 徽标亮起但播放器里字幕不可选** → 只能靠**同名外挂 SRT**（已提取 415 条中文台词到
+    `…-dv.srt`，UTF-8 BOM）。即重封装保住了 DV 信令，**没保住字幕轨的可发现性**——
+    这是就地替换那条线遗留的能力缺口，外挂是否显示仍待重开验证。
 
 ## 2. 卡点（都需要用户动作）
 
 | # | 卡点 | 需要什么 |
 |---|---|---|
-| 1 | **NUC9 访问凭据** | 公钥装进 `C:\ProgramData\ssh\administrators_authorized_keys`（或给 Windows 账号密码；本机有 `sshpass`）。公钥：`ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILhT/leDunBWYddgIxCwlJP9imx9Qk9w6hvsheHWojzG a1-6@michael` |
-| 2 | **电视媒体中心的 movie2 卡片** | 用户自己在电视上「添加NAS设备」（IP 192.168.1.68 + 账号密码） |
+| 1 | **NUC9 访问凭据** | 公钥装进 `C:\ProgramData\ssh\administrators_authorized_keys`（或给 Windows 账号密码；本机有 `sshpass`）。公钥：`ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILhT/leDunBWYddgIxCwlJP9imx9Qk9w6hvsheHWojzG a1-6@michael`。<br>**12-05 复核仍不通**：三账号 Permission denied、`.68:8899` 关闭 |
+| 2 | ~~电视的 movie2 卡片~~ | **已解**（12-05 重新添加成功，可浏览播放）。跨重启是否保留待复测 |
 | 3 | **serve 搬 NUC9 后 dvplay 的地址** | pack host 由自动发现接管；兜底手填 `192.168.1.68:8899` |
+| 4 | **原生播放器的字幕** | 内嵌轨不可选（见事实 10）→ 要么验同名外挂 SRT，要么改字幕交付形态 |
+| 5 | **HOME 协议下的 NAS 续播** | 卡片已恢复，可跑 `verify-resume-browse-tv.sh` 复验（此前只在本地文件上验过） |
 
 ## 3. 拿到凭据后的动手顺序
 
@@ -219,18 +229,20 @@ App 走 Jellyfin 直连流时字幕没有 .vtt 可用，只能自己找。实测
    （缓存落 NUC9 本机卷、serve 监听 :8899、源走同机 Jellyfin、计划任务 + 防火墙 + 自检）
 2. 装自愈：`scripts/nuc9-repair-jellyfin.ps1` + `jellyfin_watch.py`（Jellyfin 反复挂过 ≥3 次）
 3. 从 Mac 侧验 `http://192.168.1.68:8899/` 与 `/jf/pack` 出包 → 确认 Mac 磁盘不再被吃
-4. 电视上重新添加 movie2 → `scripts/verify-resume-browse-tv.sh` 跑**真实浏览路径**的续播验收
+4. 电视上用**已恢复的 movie2 卡片**跑 `scripts/verify-resume-browse-tv.sh`
+   （真实浏览路径 + HOME 协议的续播验收）；顺带验同名外挂 SRT 是否显示
 5. Mac 上的 serve 停掉（launchd `com.dvpack.serve`）→ Mac 彻底不在这条链路上
 
-## 4. 未提交清单（三仓库）
+## 4. 提交状态（12-05 复核）
 
-- **dvpack**：`dvpack/native.py`（faststart + `resume_check` + 文案纠错）、`dvpack/bmff.py`、
-  `dvpack/__main__.py`（`dvpack resume`）、`dvpack/serve.py`（两个环境变量）、
-  `tests/test_native.py`、`tests/test_jfpack.py`、`scripts/{verify-resume-tv.sh,verify-resume-browse-tv.sh,jellyfin_watch.py,jellyfin-watch.ps1,nuc9-repair-jellyfin.ps1,nuc9-native.ps1,nuc9-native.sh,nuc9-serve.ps1,nuc9-native.md}`、`HANDOFF.md`
-- **dvplay**：`dvplay/ContentView.swift`（继续观看口径 + 进度覆盖 + 遥测钩子）、`dvplay/PlayerModel.swift`（`ResumeStore.all()`）
-  ——⚠️ 这两个文件里还压着**本轮之前**未提交的字幕/NAS/首页分页改动，别当成全是本轮的
-- **tcl-q10g-tv-opt**：只有 `docs/HANDOFF.md`
-- 部署包 `_out/nuc9-deploy/dvpack-nuc9.zip`（323MB，已含最新代码；**还没打到 NUC9**）
+- **dvpack**：已全部提交（含 v48/v49 两条交接线与我的两处接口修复）。
+  ⚠️ 标题曾撞号：另一会话的 subs-put 段与我的磁盘清理段都写 v48 → **后者已改判 v49**。
+  当前分支 `fix/lan-address` **ahead 2 未推送**
+- **dvplay**：我的续播四处改动在 `0a4a93d`；磁盘清理交接单列在 `d9a961c`。
+  工作树仍剩**另一会话的字幕改动**（`ContentView/JellyfinClient/PlayerModel` + 4 段字幕交接），**我没提交也不该提交**
+- **tcl-q10g-tv-opt**：工作树 `docs/HANDOFF.md` 的改动是**另一会话的 12-05 验收记录**
+  （movie2 重添加 / 字幕不可选 / 27 部就地重封装），我未提交它
+- 部署包 `_out/nuc9-deploy/dvpack-nuc9.zip`（367MB，已含 `/jf/subs` 与全部脚本；**还没打到 NUC9**）
 
 ---
 
