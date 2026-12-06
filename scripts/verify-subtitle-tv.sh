@@ -68,11 +68,14 @@ log() { printf '%s\n' "$*"; }
 plog() { printf '%s\n' "$*" >&2; }
 say() { printf '\n=== %s\n' "$*"; }
 
-adb_() { adb -s "$DEV" shell "$@" 2>&1; }
+# adb 调用层统一走 scripts/tv-adb.sh（这台电视 adbd 会随机掉线，裸调会让整轮作废）
+source "$(dirname "$0")/tv-adb.sh"
+adb_() { tadb_send "$@"; }                       # 发命令：不重试（重试会重复按键）
+adb_read() { tadb_read "$@"; }                   # 读结果：空输出即重连重试
 
 # ---------- 前置检查 ----------
 # 按 adb 的**退出码**判在线（不 grep 输出：报错文本里可能恰好含 "ok"，会误判成在线）
-if ! adb -s "$DEV" shell true >/dev/null 2>&1; then
+if ! tadb_ensure; then
   log "FAIL  电视不在线（$DEV）。先确认已开机且 adb 可达：adb connect $DEV"
   log "      当前 adb devices：$(adb devices | awk 'NR>1 && $2=="device"{printf "%s ", $1}')"
   exit 2
@@ -85,6 +88,7 @@ say "前置：目录与文件"
 MISSING=0
 for f in "$MP4" "$SRT"; do
   [ -z "$f" ] && continue
+  tadb_ensure >/dev/null 2>&1
   if adb -s "$DEV" shell "test -f $DIR/$f" >/dev/null 2>&1; then
     log "  有  $DIR/$f"
   else
@@ -93,6 +97,7 @@ for f in "$MP4" "$SRT"; do
   fi
 done
 if [ "$SKIP_MKV" -eq 0 ]; then
+  tadb_ensure >/dev/null 2>&1
   if [ -n "$MKV" ] && adb -s "$DEV" shell "test -f $DIR/$MKV" >/dev/null 2>&1; then
     log "  有  $DIR/$MKV"
   else
@@ -109,6 +114,8 @@ probe_subs() {
   local ext="${file##*.}" mime="video/mp4"
   [ "$ext" = "mkv" ] && mime="video/x-matroska"
 
+  # 发送类命令不重试，所以先确保连着；连不上就直接判探针无效（别拿丢了的按键当字幕结论）
+  tadb_ensure || { plog "  [$label] 电视不可达 → 探针无效"; echo "INVALID"; return 0; }
   adb_ "am force-stop $PKG" >/dev/null
   sleep 2
   # 直接进**播放 Activity**（浏览路径由 verify-resume-browse-tv.sh 负责，这里只测字幕）。
@@ -121,7 +128,7 @@ probe_subs() {
 
   # 探针有效性闸：没有播放会话 = 播放器没起来，此时「读不到字幕」不能当
   # 「字幕不可选」——这正是 12-05 误判的根源，必须区分开。
-  if ! adb_ "dumpsys media_session" | grep -q "package=$PKG"; then
+  if ! adb_read "dumpsys media_session" | grep -q "package=$PKG"; then
     plog "  [$label] 没有播放会话 → **探针无效**（播放器没起来），不能据此判字幕"
     echo "INVALID"
     return 0
@@ -133,7 +140,7 @@ probe_subs() {
   adb_ "input keyevent 82" >/dev/null
   sleep 2
   local txt
-  txt=$(adb_ "uiautomator dump /sdcard/sub-ui.xml >/dev/null; cat /sdcard/sub-ui.xml" | tr '<' '\n<' | grep -oE 'text="[^"]+"' | sed 's/text="//;s/"$//')
+  txt=$(adb_read "uiautomator dump /sdcard/sub-ui.xml >/dev/null; cat /sdcard/sub-ui.xml" | tr '<' '\n<' | grep -oE 'text="[^"]+"' | sed 's/text="//;s/"$//')
   if ! printf '%s\n' "$txt" | grep -q '字幕'; then
     plog "  [$label] 选项面板里没有「字幕」项 → **探针无效**（面板没出来）"
     echo "INVALID"
@@ -147,7 +154,7 @@ probe_subs() {
   sleep 1
   adb_ "input keyevent 66" >/dev/null
   sleep 2
-  txt=$(adb_ "uiautomator dump /sdcard/sub-ui.xml >/dev/null; cat /sdcard/sub-ui.xml" | tr '<' '\n<' | grep -oE 'text="[^"]+"' | sed 's/text="//;s/"$//')
+  txt=$(adb_read "uiautomator dump /sdcard/sub-ui.xml >/dev/null; cat /sdcard/sub-ui.xml" | tr '<' '\n<' | grep -oE 'text="[^"]+"' | sed 's/text="//;s/"$//')
   if [ -z "$txt" ]; then
     plog "  [$label] 字幕列表读不到 → **探针无效**"
     echo "INVALID"

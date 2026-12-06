@@ -19,6 +19,8 @@
 set -uo pipefail
 
 DEV="192.168.1.16:5555"
+# 电视 adbd 会随机掉线（2026-12-06 单会话 7 次）→ 统一走带重连的调用层
+source "$(dirname "$0")/tv-adb.sh"
 PKG="com.tcl.ui_mediaCenter"
 FOLDER="multiscreen"
 FILE="long-front.mp4"
@@ -39,21 +41,21 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-adb -s "$DEV" get-state >/dev/null 2>&1 || { echo "电视不可达（adb $DEV）" >&2; exit 2; }
+tadb_ensure || { echo "电视不可达（adb $DEV）" >&2; exit 2; }
 
 pos() {
-  adb -s "$DEV" shell "dumpsys media_session" 2>&1 |
+  tadb_read "dumpsys media_session" |
     grep -oE "position=[0-9]+" | head -1 | cut -d= -f2
 }
 
 dump_text() {
-  adb -s "$DEV" shell "uiautomator dump /sdcard/_vb.xml >/dev/null 2>&1; cat /sdcard/_vb.xml" 2>&1 |
+  tadb_read "uiautomator dump /sdcard/_vb.xml >/dev/null 2>&1; cat /sdcard/_vb.xml" |
     tr '<' '\n<' | grep -oE 'text="[^"]+"' | sed 's/text="//; s/"$//'
 }
 
 # 从当前界面里找某个标题的坐标，取不到就返回空
 find_bounds() {
-  adb -s "$DEV" shell "uiautomator dump /sdcard/_vb.xml >/dev/null 2>&1; cat /sdcard/_vb.xml" 2>&1 |
+  tadb_read "uiautomator dump /sdcard/_vb.xml >/dev/null 2>&1; cat /sdcard/_vb.xml" |
     tr '<' '\n<' | grep -oE "text=\"$1\"[^>]*bounds=\"\\[[0-9]+,[0-9]+\\]\\[[0-9]+,[0-9]+\\]\"" |
     head -1 | grep -oE "\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]" | head -1
 }
@@ -96,7 +98,7 @@ if ! dump_text | grep -q "$FILE"; then
 fi
 
 # 点文件（long-front 在第一个格子；换文件名时用 uiautomator 取坐标）
-adb -s "$DEV" shell "uiautomator dump /sdcard/_vb.xml >/dev/null 2>&1; cat /sdcard/_vb.xml" 2>&1 |
+tadb_read "uiautomator dump /sdcard/_vb.xml >/dev/null 2>&1; cat /sdcard/_vb.xml" |
   tr '<' '\n<' | grep -oE "text=\"$FILE\"[^>]*bounds=\"\\[[0-9]+,[0-9]+\\]\\[[0-9]+,[0-9]+\\]\"" |
   head -1 | grep -oE "\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]" | head -1 > /tmp/_vb_bounds 2>/dev/null
 B=$(cat /tmp/_vb_bounds 2>/dev/null)

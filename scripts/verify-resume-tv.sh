@@ -21,6 +21,8 @@
 set -uo pipefail
 
 DEV="192.168.1.16:5555"
+# 电视 adbd 会随机掉线（2026-12-06 单会话 7 次）→ 统一走带重连的调用层
+source "$(dirname "$0")/tv-adb.sh"
 FILE=""
 PLAY=80
 TOL=5
@@ -43,13 +45,13 @@ PKG="com.tcl.ui_mediaCenter"
 ACT="$PKG/com.tcl.common.mediaplayer.video.UI.VideoPlayerActivity"
 
 pos() {
-  adb -s "$DEV" shell "dumpsys media_session" 2>&1 |
+  tadb_read "dumpsys media_session" |
     grep -oE "position=[0-9]+" | head -1 | cut -d= -f2
 }
 
 # ---------------------------------------------------------------- 人工驱动模式
 if [ "$MANUAL" = "1" ]; then
-  adb -s "$DEV" get-state >/dev/null 2>&1 || { echo "电视不可达（adb $DEV）" >&2; exit 2; }
+  tadb_ensure || { echo "电视不可达（adb $DEV）" >&2; exit 2; }
   echo "==> 人工驱动模式：走媒体中心浏览 NAS 的真实路径"
   echo "    脚本每 0.5s 读一次播放位置，全程 ${WATCH}s"
   echo
@@ -106,7 +108,8 @@ fi
 
 [ -n "$FILE" ] || { echo "用法：$0 <电视上的文件路径> [--play 秒] [--device host:port] | --manual" >&2; exit 2; }
 
-adb -s "$DEV" get-state >/dev/null 2>&1 || { echo "电视不可达（adb $DEV）" >&2; exit 2; }
+tadb_ensure || { echo "电视不可达（adb $DEV）" >&2; exit 2; }
+tadb_ensure >/dev/null 2>&1
 adb -s "$DEV" shell "test -f '$FILE'" >/dev/null 2>&1 || { echo "电视上找不到：$FILE" >&2; exit 2; }
 
 play() {
