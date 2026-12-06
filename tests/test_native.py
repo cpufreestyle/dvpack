@@ -596,3 +596,62 @@ def test_resume_report_flags_not_ready(monkeypatch, tmp_path, capsys):
 
     assert native.resume_report([src]) == 1
     assert "不可续播" in capsys.readouterr().out
+
+
+# ── 字幕交付风险提示（2026-12-05 真机实测：这台电视不选 MP4 内嵌字幕轨）──────────
+
+def test_no_subtitle_means_no_caveat():
+    assert native.classify(source(), "dvcC", "dvh1").sub_note == ""
+
+
+def test_text_subtitle_caveat_states_embedded_unusable():
+    """文本字幕要提示「内嵌不可选」，但**不能**因此改判 action——只提示。"""
+    v = native.classify(_source_with_subs(["subrip"]), "", "")
+    assert "不选内嵌字幕轨" in v.sub_note
+    assert "别就地替换" in v.sub_note
+    assert v.action in (native.ACTION_FIX, native.ACTION_SKIP), "字幕风险不该改变 action"
+
+
+def test_image_subtitle_caveat_says_track_dropped():
+    v = native.classify(_source_with_subs(["hdmv_pgs_subtitle"]), "", "")
+    assert "整条丢掉" in v.sub_note
+
+
+def test_bilingual_text_subtitles_counted():
+    v = native.classify(_source_with_subs(["subrip", "ass"]), "", "")
+    assert "2 条文本字幕轨" in v.sub_note
+
+
+def test_summarize_reports_subtitled_count_and_warns():
+    def row(path, action, size, sub_note=""):
+        return native.AuditRow(
+            path=path, action=action, container="", colour="", dovi="",
+            signalling="", reasons="", size=size, sub_note=sub_note,
+        )
+
+    rows = [
+        row("/m/a.mp4", native.ACTION_FIX, 5_000_000_000, "源有 1 条文本字幕轨：…不选内嵌字幕轨…"),
+        row("/m/b.mp4", native.ACTION_FIX, 4_000_000_000),
+        row("/m/c.mkv", native.ACTION_SKIP, 1_000_000_000, "源有 1 条图像字幕轨…"),
+    ]
+    out = native.summarize(rows)
+    assert "2 部带字幕" in out
+    assert "1 部本会被判 fix" in out, "待修里带字幕的那部必须点名拦住"
+    assert "先别就地替换" in out
+
+
+def test_summarize_silent_when_no_subtitles():
+    rows = [native.AuditRow(
+        path="/m/a.mp4", action=native.ACTION_FIX, container="", colour="",
+        dovi="", signalling="", reasons="", size=1,
+    )]
+    assert "带字幕" not in native.summarize(rows)
+
+
+def test_csv_has_sub_note_column():
+    assert "sub_note" in native.CSV_FIELDS
+    d = native.AuditRow(
+        path="/m/a.mp4", action=native.ACTION_FIX, container="", colour="",
+        dovi="", signalling="", reasons="", size=1, sub_note="x",
+    ).as_dict()
+    assert set(d) == set(native.CSV_FIELDS), "CSV 表头与行数据必须一致"

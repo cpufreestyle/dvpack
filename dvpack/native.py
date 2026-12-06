@@ -80,6 +80,9 @@ class NativeVerdict:
     reasons: 需要动的项（fix）或不动的理由（skip），逐条可读。
     duration: 片长（秒），0 = 探测不到。
     moov_front: moov 是否排在 mdat 之前；None = 判不出来或与本判据无关。
+    sub_note: 字幕交付风险说明；空 = 源无字幕轨。非空表示**重封装后字幕在这台电视上
+              不可用**（2026-12-05 真机实测：原生播放器不选 MP4 内嵌字幕轨），
+              交付形态定稿前这类片子别就地替换。不改变 action，只作提示。
     """
 
     action: str
@@ -90,6 +93,7 @@ class NativeVerdict:
     signalling: str = ""
     duration: float = 0.0
     moov_front: bool | None = None
+    sub_note: str = ""
 
     @property
     def needs_fix(self) -> bool:
@@ -99,6 +103,36 @@ class NativeVerdict:
 def _is_mp4ish(source: SourceInfo) -> bool:
     fmt = source.format_name.lower()
     return any(hint in fmt for hint in _MP4_HINTS)
+
+
+def _subtitle_caveat(source: SourceInfo) -> str:
+    """源带字幕时给出交付风险提示（只提示，不改 action）。
+
+    依据是 2026-12-05 真机实测 + 当天对 ffmpeg 的实测排除，全部见 native_command 的文档：
+      · 这台电视的原生播放器**不选 MP4 内嵌字幕轨**（DV 徽标亮、播放正常，菜单无字幕项）；
+      · 换 tx3g 不存在（ffmpeg 无 tx3g 编码器）；
+      · 保 MKV 塞 mov_text 不行（matroska muxer 拒），且自带 ffmpeg 的 matroska 无 DOVI 写入项。
+    图像字幕更直接：MP4 装不下，重封装会**整条丢掉**。
+    """
+    subs = getattr(source, "subtitle_streams", ()) or ()
+    if not subs:
+        return ""
+    text_n = sum(1 for s in subs if s.is_text)
+    img_n = len(subs) - text_n
+    parts = []
+    if text_n:
+        parts.append(
+            f"源有 {text_n} 条文本字幕轨：重封装后转成 MP4 内嵌 mov_text，"
+            "而本机原生播放器**不选内嵌字幕轨**（2026-12-05 真机实测）"
+        )
+    if img_n:
+        names = "/".join(
+            sorted({(s.codec or "图像") for s in subs if not s.is_text})
+        )
+        parts.append(
+            f"源有 {img_n} 条图像字幕轨（{names}）：MP4 装不下，重封装会整条丢掉"
+        )
+    return "；".join(parts) + "。交付形态定稿前这类片子别就地替换（验原 MKV 或同名外挂 SRT，见 scripts/verify-subtitle-tv.sh）"
 
 
 def classify(
@@ -129,6 +163,7 @@ def classify(
         dovi=str(dovi),
         duration=source.duration,
         moov_front=moov_front,
+        sub_note=_subtitle_caveat(source),
     )
 
     if video.codec != "hevc":
@@ -334,8 +369,18 @@ def native_command(src: Path, dst: Path, source: SourceInfo) -> list[str]:
         丢掉就是丢内容；电视默认仍播第 1 条主音轨；
       · 字幕：源字幕**全是文本**时一起搬，MP4 里转 `mov_text`（`-c:s mov_text`）。
         图像字幕（pgssub/dvdsub）MP4 装不下，不搬。
-        ⚠️ 电视读 MP4 里 mov_text 的行为尚未在这台电视上实测过——
-        样片已放在 `dv_fixed` 共享里待真机确认，确认前不要全量替换带字幕的片源。
+        ⚠️ **2026-12-05 真机已实测：这台电视的原生播放器不选 MP4 里的内嵌字幕轨**。
+        从 `movie2/_dv/` 播带字幕的重封装样片，DV 徽标亮起、播放正常，但菜单里没有字幕项
+        （判据是 UI 菜单文字，不是截图——视频层是硬解 overlay，截不到）。
+        已排除的两条退路（都实测过，别再试）：
+          - 换 `tx3g`：ffmpeg **没有 tx3g 编码器**（`Unknown encoder 'tx3g'`），只有解码器；
+          - 保留 MKV 容器塞 mov_text：matroska muxer 明确拒（`Subtitle codec mov_text
+            is not supported`），且本仓库自带的 ffmpeg 的 matroska muxer 没有 DOVI 写入项
+            （`Unrecognized option 'docl'`）。
+        所以带字幕的片要么**直接交付原始 MKV**（原片本就带 DV + subrip/ass，待真机验字幕可选性），
+        要么**同名外挂 SRT** 成对落盘。验收脚本：`scripts/verify-subtitle-tv.sh`。
+        本函数仍会把字幕搬进 MP4（保留信息、不损坏内容），但**产物在内嵌字幕这项上
+        对这台电视无效**——带字幕片在交付形态定稿前不要就地替换。
 
     `-movflags +faststart` 是 moov 前置：索引排在码流之前，播放器起播即可定位任意时间点
     （走网络渐进拉取时尤其明显，索引在尾就得先把整片拉下来）。
@@ -499,6 +544,7 @@ class AuditRow:
     signalling: str
     reasons: str
     size: int = 0
+    sub_note: str = ""
 
     def as_dict(self) -> dict[str, str | int]:
         return {
@@ -510,10 +556,21 @@ class AuditRow:
             "signalling": self.signalling,
             "reasons": self.reasons,
             "size": self.size,
+            "sub_note": self.sub_note,
         }
 
 
-CSV_FIELDS = ("path", "action", "container", "colour", "dovi", "signalling", "reasons", "size")
+CSV_FIELDS = (
+    "path",
+    "action",
+    "container",
+    "colour",
+    "dovi",
+    "signalling",
+    "reasons",
+    "size",
+    "sub_note",
+)
 
 
 def iter_media(roots: list[Path], *, exts: frozenset[str] = MEDIA_EXTS) -> list[Path]:
@@ -555,6 +612,7 @@ def audit_row(path: Path) -> AuditRow:
         dovi=verdict.dovi,
         signalling=verdict.signalling,
         reasons=" | ".join(verdict.reasons),
+        sub_note=verdict.sub_note,
         size=size,
     )
 
@@ -581,10 +639,22 @@ def summarize(rows: list[AuditRow]) -> str:
     parts = [f"{a}={counts.get(a, 0)}" for a in order if counts.get(a, 0)]
     total_mb = sum(r.size for r in rows) / 1024 / 1024
     fix_mb = sum(r.size for r in rows if r.action == ACTION_FIX) / 1024 / 1024
-    return (
+    out = (
         f"共 {len(rows)} 个文件（{total_mb:.0f}MB）：" + " ".join(parts)
         + f"；待重封装占用 {fix_mb:.0f}MB，产物另需同等空间"
     )
+    # 带字幕的单列一行：这批**不能就地替换**，交付形态要等真机验完 MKV / 外挂 SRT 再定。
+    sub_rows = [r for r in rows if r.sub_note]
+    if sub_rows:
+        fix_sub = [r for r in sub_rows if r.action == ACTION_FIX]
+        sub_mb = sum(r.size for r in sub_rows) / 1024 / 1024
+        out += (
+            f"\n其中 {len(sub_rows)} 部带字幕（{sub_mb:.0f}MB）——"
+            f"重封装后字幕在这台电视上不可用（见 sub_note 列）"
+        )
+        if fix_sub:
+            out += f"，其中 {len(fix_sub)} 部本会被判 fix：**先别就地替换**"
+    return out
 
 
 @dataclass(frozen=True)
@@ -714,6 +784,8 @@ def run_from_args(args, *, fix: bool) -> int:
         label = row.action
         extra = f" [{row.colour}]" if row.action == ACTION_FIX else ""
         print(f"{label:>6}  {path}  {row.reasons or row.signalling}{extra}")
+        if row.sub_note:
+            print(f"        ⚠ 字幕：{row.sub_note}")
 
     plan = plan_space(rows, args.out, reserve_bytes=reserve_bytes, limit=args.limit)
     print(plan.describe(args.out))

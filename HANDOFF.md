@@ -1,3 +1,73 @@
+# HANDOFF v50 (2026-12-06) — 字幕交付形态：实测砍掉两条死路 + `sub_note` 进审计口径
+
+## 一句话结论
+
+「12-05 发现内嵌字幕不可选」这件事现在有解法了，而且解法空间被**实测**砍到只剩两条：
+**优先验原始 MKV**（用户拍板），退路是同名外挂 SRT。`dvpack audit/native` 现在会把
+「这部片带字幕、重封装后字幕在这台电视上不可用」作为一等输出（`sub_note` 字段 + CSV 列 +
+汇总计数），而不是像以前那样默默把字幕转成不可用的 `mov_text`。
+
+## 两个决定（用户 12-06 拍的）
+
+1. **带字幕的 16 部：优先验原始 MKV** —— 原片本就带 DV + subrip/ass，如果电视能选字幕，
+   那这批**根本不该重封装**。重封装只服务无字幕片（已做的 27 部不受影响）。
+2. **serve 与打包缓存暂不搬 NUC9** —— 搬的原始动机是「Mac 只剩 29Gi 出不了一部完整片」，
+   现在磁盘 **150Gi 可用**、缓存只占 6G，硬约束消失。剩下唯一收益是「Mac 关机也能看」，
+   不值得再为凭据和链路切换折腾。**别再提这件事**，除非磁盘又紧了或用户明确要 Mac 下线。
+
+## 实测排除的两条死路（都跑过命令，别再试）
+
+| 候选 | 实测报错 | 结论 |
+|---|---|---|
+| 字幕改 `tx3g` | `Unknown encoder 'tx3g'` | ffmpeg **没有 tx3g 编码器**（只有解码器），这条路不存在 |
+| 保 MKV 容器塞 mov_text | `Subtitle codec mov_text (94213) is not supported` + `Unrecognized option 'docl'` | matroska muxer 拒收 mov_text，且本仓库自带 ffmpeg 的 matroska **没有 DOVI 写入项** |
+
+顺带一条容易误判的：**电视的播放器菜单用 `uiautomator` 读得到文字**，而视频层是硬解 overlay
+——`screencap` 恒为同一张 10595 字节黑帧（实测）。所以字幕可选性用 UI 文本判，不要用截图判。
+
+## 代码改动（`dvpack/native.py`）
+
+- `NativeVerdict.sub_note` / `AuditRow.sub_note`：空 = 源无字幕轨；非空 = 这类片子重封装后
+  字幕对这台电视无效。**只提示，不改 `action`**（避免把一个未验完的假设写进判据）。
+- 新增 `_subtitle_caveat(source)`：区分文本轨（转 mov_text 后不可选）与图像轨
+  （MP4 装不下，**整条丢掉**），并给出该走的验收路径。
+- `CSV_FIELDS` 加 `sub_note` 列 → 片库能直接筛出这批。
+- `summarize()` 末尾多一行：`其中 N 部带字幕（X MB）… 其中 M 部本会被判 fix：先别就地替换`。
+  这个数字就是本次决策要的东西，以前得自己写 python 筛 CSV。
+- `native_command` 的文档：把那句「⚠️ 电视读 mov_text 未实测」改成**已实测不支持**，
+  并写清两条死路的报错原文。
+
+## 新脚本 `scripts/verify-subtitle-tv.sh`
+
+三形态一次测完（A 原始 MKV / B MP4 内嵌 mov_text / C MP4 + 同名外挂 SRT），输出判定矩阵，
+四种结论分别对应退出码。判据是字幕菜单的 UI 文字。
+
+**已用假 adb 桩把四条判定分支全跑过**（A 可→rc0、仅 C 可→rc0、全不可→rc1、设备离线→rc2），
+修掉两个真 bug：`probe_subs` 内部日志走 stdout 会被 `$(...)` 当成返回值捕获（改 stderr）；
+在线/文件存在性检查原来 grep 输出文本，改成按退出码判。
+
+**但没在真机上跑过** —— 电视当前离线（`192.168.1.16` ping 不通、adb 掉线）。
+
+## 待办（电视上线后）
+
+1. 从 NUC9 的 `movie2` 取一部**带字幕的原始 MKV** 放进 `/storage/emulated/0/userdata/multiscreen/`
+   （媒体中心只扫这个目录），配一部重封装 MP4 与同名 SRT；
+2. `scripts/verify-subtitle-tv.sh --mp4 X-dv.mp4 --mkv X.mkv` → 看落在结论 1/2/4 哪条；
+3. 若结论 1（原 MKV 就能选字幕）：把带字幕片在 `classify` 里正式改判 `skip`，
+   并补一条 TV_RESUME_RULES 式的说明；若结论 2：给 `native` 加 `--with-srt` 成对落盘。
+
+## 验证
+
+- `tests/test_native.py` **49 passed**（新增 7 条：无字幕不提示、文本轨提示不可选、
+  图像轨提示整条丢、双语计数、汇总点名拦住、无字幕时汇总沉默、CSV 表头与行数据一致）
+- 全量 **994 passed / 22 skipped**
+- 真样本端到端：`dvpack audit` 对带 mov_text 的 MP4 打出逐片警告 + 汇总「1 部带字幕」
+
+未提交状态见下一条段落；`dvpack-nuc9.zip` 是 v49 时按 `ca9d942` 打的，**不含本轮改动**，
+真要上机需重打。
+
+---
+
 # HANDOFF v48 (2026-11-29 21:05) — 手工补字幕：`dvpack subs-put` + 缓存按条数多者胜
 
 ## 场景
@@ -200,9 +270,9 @@ App 走 Jellyfin 直连流时字幕没有 .vtt 可用，只能自己找。实测
 
 | 链 | 目标 | 现状 |
 |---|---|---|
-| **A. 电视原生媒体中心**（TCL Q10G，192.168.1.16） | DV 徽标 + 断点续播 | 重封装链路齐了（faststart / DV 信令 / 稳定路径 / 空间预检 / `dvpack resume` / 两个验收脚本）。**续播的真机根因已定位**：电视只在**切后台（HOME）**时写书签，BACK 不写。<br>**12-05 更新**：movie2 卡片已重新添加成功（`.68` →「选择空间」→ `movie2`，可浏览播放）；从 `movie2/_dv/` 播带字幕样片 **DV 徽标已亮起**（用户确认），但**内嵌字幕在原生播放器上不可选** → 已补同名 SRT，外挂显示待重开验证。**HOME 协议下的 NAS 真实路径续播仍未复验** |
+| **A. 电视原生媒体中心**（TCL Q10G，192.168.1.16） | DV 徽标 + 断点续播 + 字幕 | 重封装链路齐了（faststart / DV 信令 / 稳定路径 / 空间预检 / `dvpack resume` / 验收脚本）。**续播的真机根因已定位**：电视只在**切后台（HOME）**时写书签，BACK 不写。**12-05 更新**：movie2 卡片已重加、重封装样片 **DV 徽标已亮起**，但**MP4 内嵌字幕轨不可选** → **12-06 决定优先验原始 MKV**（见 v50），`sub_note` 已进审计口径拦住这批片的就地替换。**HOME 协议下的 NAS 真实路径续播仍未复验** |
 | **B. Apple TV dvplay** | 进媒体库直接播上次断点 | **已实现并真机验通**：`继续观看` 排 → 点进去 `seek 66.7s`。根因是那一排只看 Jellyfin 进度，而我们的播放不经 Jellyfin session → 改成本地续播存档兜底 |
-| **C. NUC9 出片/打包** | 缓存与 serve 搬去 NUC9 | **出片这一半已完成**：`dvpack native` 在真实片库（65 部 / 376.9GB）就地修好 **27 部**（`ok=26 / fail=0`，单部 23~106 秒），详见本文件 **`## v74`** 段（另一套编号）。<br>**serve 这一半未动**：`.68:8899` 仍关闭、SSH 三账号仍 Permission denied → 缓存与 serve 仍在 Mac 上，`dvpack-nuc9.zip` 待上机 |
+| **C. NUC9 出片/打包** | 出片已完成；serve **决定不搬** | **出片这一半已完成**：`dvpack native` 在真实片库（65 部 / 376.9GB）就地修好 **27 部**（`ok=26 / fail=0`，单部 23~106 秒），详见本文件 **`## v74`** 段（另一套编号）。<br>**serve 这一半已决定不做**（12-06 用户拍板）：搬的原始动机是 Mac 只剩 29Gi，现在 150Gi 可用、缓存仅占 6G → 硬约束消失。**别再提搬家，除非磁盘又紧或用户明确要 Mac 下线** |
 
 ## 1. 已定论的事实（都有实测证据，别再重推）
 
@@ -230,26 +300,38 @@ App 走 Jellyfin 直连流时字幕没有 .vtt 可用，只能自己找。实测
     **DV 徽标亮起但播放器里字幕不可选** → 只能靠**同名外挂 SRT**（已提取 415 条中文台词到
     `…-dv.srt`，UTF-8 BOM）。即重封装保住了 DV 信令，**没保住字幕轨的可发现性**——
     这是就地替换那条线遗留的能力缺口，外挂是否显示仍待重开验证。
+11. **字幕的两条退路都已被实测排除**（12-06）：换 `tx3g` 不存在
+    （`Unknown encoder 'tx3g'`，ffmpeg 只有解码器）；保 MKV 塞 mov_text 也不行
+    （`Subtitle codec mov_text is not supported`，且自带 ffmpeg 的 matroska muxer
+    没有 DOVI 写入项 `Unrecognized option 'docl'`）。只剩**原始 MKV** 与**同名外挂 SRT**。
+12. **这台电视的字幕可选性要用 UI 菜单文字判，不能用截图**：视频层是硬解 overlay，
+    `screencap` 恒为同一张 10595 字节黑帧；而播放器菜单是普通 View，`uiautomator dump` 读得到。
 
-## 2. 卡点（都需要用户动作）
+## 2. 卡点（12-06 重整）
 
 | # | 卡点 | 需要什么 |
 |---|---|---|
-| 1 | **NUC9 访问凭据** | 公钥装进 `C:\ProgramData\ssh\administrators_authorized_keys`（或给 Windows 账号密码；本机有 `sshpass`）。公钥：`ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILhT/leDunBWYddgIxCwlJP9imx9Qk9w6hvsheHWojzG a1-6@michael`。<br>**12-05 复核仍不通**：三账号 Permission denied、`.68:8899` 关闭 |
-| 2 | ~~电视的 movie2 卡片~~ | **已解**（12-05 重新添加成功，可浏览播放）。跨重启是否保留待复测 |
-| 3 | **serve 搬 NUC9 后 dvplay 的地址** | pack host 由自动发现接管；兜底手填 `192.168.1.68:8899` |
-| 4 | **原生播放器的字幕** | 内嵌轨不可选（见事实 10）→ 要么验同名外挂 SRT，要么改字幕交付形态 |
-| 5 | **HOME 协议下的 NAS 续播** | 卡片已恢复，可跑 `verify-resume-browse-tv.sh` 复验（此前只在本地文件上验过） |
+| 1 | **电视离线**（`192.168.1.16` ping 不通、adb 掉线） | 开机上线即可跑 `scripts/verify-subtitle-tv.sh` 定字幕方案，**不需要任何凭据** |
+| 2 | **带字幕的 16 部待验** | 从 NUC9 `movie2` 取一部**带字幕的原始 MKV** 放进电视的 `userdata/multiscreen/`，跑三形态验收 |
+| 3 | **HOME 协议下的 NAS 续播** | 卡片已恢复，可跑 `verify-resume-browse-tv.sh` 复验（此前只在本地文件上验过） |
+| 4 | ~~NUC9 访问凭据~~ / ~~serve 搬家~~ | **12-06 已决定不做**（磁盘 150Gi，硬约束消失）。若日后要搬：公钥装 `C:\ProgramData\ssh\administrators_authorized_keys`，跑 `scripts/nuc9-serve.ps1 -CacheRoot D:\dvpack-cache`（**别指 `D:\movie`**，片库盘只剩 57GB） |
+| 5 | **serve 搬 NUC9 后 dvplay 的地址** | 同上，暂不适用；真要搬时 pack host 由自动发现接管，兜底手填 `192.168.1.68:8899` |
 
-## 3. 拿到凭据后的动手顺序
+## 3. 当前动手顺序（12-06 起，字幕优先）
 
-1. `scp dvpack-nuc9.zip` → NUC9 → 解到 `C:\dvpack` → 跑 `scripts/nuc9-serve.ps1`
-   （缓存落 NUC9 本机卷、serve 监听 :8899、源走同机 Jellyfin、计划任务 + 防火墙 + 自检）
-2. 装自愈：`scripts/nuc9-repair-jellyfin.ps1` + `jellyfin_watch.py`（Jellyfin 反复挂过 ≥3 次）
-3. 从 Mac 侧验 `http://192.168.1.68:8899/` 与 `/jf/pack` 出包 → 确认 Mac 磁盘不再被吃
-4. 电视上用**已恢复的 movie2 卡片**跑 `scripts/verify-resume-browse-tv.sh`
-   （真实浏览路径 + HOME 协议的续播验收）；顺带验同名外挂 SRT 是否显示
-5. Mac 上的 serve 停掉（launchd `com.dvpack.serve`）→ Mac 彻底不在这条链路上
+1. 电视上线 → 从 NUC9 `movie2` 取一部**带字幕的原始 MKV** + 对应的重封装 MP4（`_dv/` 里有）
+   放进电视 `/storage/emulated/0/userdata/multiscreen/`；
+2. `scripts/verify-subtitle-tv.sh --mp4 X-dv.mp4 --mkv X.mkv` → 落在结论 1 / 2 / 4 哪条；
+3. 结论 1（原 MKV 能选字幕）→ 把带字幕片在 `classify` 里正式改判 `skip`，带字幕的 16 部不动；
+   结论 2（只有外挂可用）→ 给 `native` 加 `--with-srt` 成对落盘；
+   结论 4（都不行）→ 字幕改走 dvplay / Nova，或考虑 hardsub；
+4. 顺带跑 `scripts/verify-resume-browse-tv.sh` 复验 HOME 协议下的 NAS 续播；
+5. `dvpack audit /mnt/movie2 --csv` 用新的 `sub_note` 列复核那 16 部的名单与容量。
+
+> ~~搬 serve 与缓存到 NUC9~~ 已决定不做（见卡点 4）。若日后重启这件事：
+> 传包 → `nuc9-serve.ps1 -CacheRoot D:\dvpack-cache` → 装自愈 → 验出包 → 停 Mac serve，
+> **顺序不能错**：Mac 与 NUC9 同时在 `:8899` 上会被 `packAutoDiscover` 抢错机器
+> （历史上 `dvpack.local` 解析到退役部署机导致真机起播失败 NSURLError -1004 就是这个成因）。
 
 ## 4. 提交状态（12-05 已收口，三仓库全部同步 GitHub）
 
