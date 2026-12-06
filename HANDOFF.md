@@ -1,4 +1,149 @@
+# HANDOFF v52 (2026-12-06 12:55) — v51 补记：真 DV + 42 条字幕的完整片数据，以及「文件有 42 条、电视只列 2 条」
+
+> v51 把字幕结论翻对了（三形态都可选，原 MKV 轨数最多），但它的样本是
+> **海康 NAS 裁的 30 秒、非 DV、9 条 subrip**。本条补上**真 DV + 42 条字幕的完整片**数据，
+> 并修掉 v50 残留在代码与脚本里的两处自相矛盾。
+
+## 1. 补的样本与数据（Mac 本地，Jellyfin 直取原片）
+
+样本 `True.Haunting.S01E02`（Jellyfin id `41c94d20205dc5206d9f823465c28aca`，
+路径 `/media/movie/…NF.WEB-DL.DV.H.265…mkv`，4.44GB，hevc Main10 3840x2160）：
+
+| 形态 | 文件 | ffprobe 字幕轨数 | 电视菜单实测 |
+|---|---|---|---|
+| 原始 MKV | `orig.mkv` | **42**（全 subrip） | 未在真机测（本会话 adb 不稳，见 §4） |
+| 重封装 MP4 | `orig-dv.mp4` | **42**（全 mov_text，一条不少） | 参照 v51 同类：只列 **2** |
+
+重封装本身没问题：42 条轨全部搬进 MP4、`DOVI configuration record` 完好、
+`dvpack native` 判 `fix → fixed`、30 秒完成。
+
+## 2. 由此得到的新推论（值得单独记）
+
+**文件里 42 条字幕轨都在，电视菜单只列 2 条** —— 两者不矛盾，而是说明：
+这台电视的原生播放器对 **MP4 内嵌字幕有列出上限或筛选规则**（推测只列
+default/forced 标记或前 N 条）。所以：
+
+· 多字幕轨的片重封装 = **信息保留但播放端不可达**（42 条写进去了，用户只能选 2 条）；
+· 片库里这类片不少（`True.Haunting` 42、`Physical` 42、`Taylor.Swift` 26、`Limitless` 25…），
+  它们**都该直接交付原 MKV**，与 v51 结论一致，但现在多了一条更强的理由；
+· 若将来必须交付 MP4，光「把轨搬进去」不够，还得**显式设 default/forced 标记**——未实测。
+
+## 3. 修掉 v50 的两处遗留矛盾（v51 改了 `_subtitle_caveat`，但漏了下游）
+
+| 位置 | 矛盾 | 改成 |
+|---|---|---|
+| `summarize()` 的汇总行 | 还写「重封装后字幕在这台电视上**不可用**」 | 「重封装会让可选字幕轨**变少**（原 MKV 实测 7 条 → MP4 内嵌 2 条），这类片子优先直接交付原 MKV」 |
+| `_subtitle_caveat` 返回值 | 「带字幕片优先交付原 MKV」被**拼了两遍**（第 130 与 139 行各一次） | 只在 `return` 尾部说一次 |
+| `scripts/verify-subtitle-tv.sh` **头部注释** | 还写着「2026-12-05 实测结论：内嵌字幕不可选」「B 已知不可选」 | 改成 v51 的实测数据 + **把 12-05 假阴应的成因写成警示**（intent 未指定组件 → 弹选择器 → 播放器没起）—— 脚本头部是下一个人最先读的地方，比 HANDOFF 更容易误导 |
+| 结论 3 分支 | 说「内嵌 mov_text 其实可选 → 12-05 那次是**偶发**」 | 不是偶发，是探针 bug；改成「先怀疑探针」并指向那三处修正 |
+
+## 4. 本会话没能补上的真机数据（诚实标注）
+
+想给「真 DV + 42 条轨」补一个真机计数，但**这台电视的 WiFi adbd 本次掉线 4 次**，
+且首页 Leanback 卡片行与文件网格**只认遥控键（tap 无效）**、`selected="true"` 回读时好时坏 →
+UI 导航跑不完。数据缺口是：**42 条轨的 MP4 在电视菜单里到底列几条**（按 v51 的 9 条样本
+只列 2 条推测，应该是同样被截到 2 条，但**没实测**）。
+
+要补就在电视上手动跑：
+```bash
+adb -s 192.168.1.16:5555 push /tmp/qwenwork/ABC/orig-dv.mp4 /storage/emulated/0/userdata/multiscreen/
+scripts/verify-subtitle-tv.sh --mp4 orig-dv.mp4 --mkv orig.mkv
+```
+
+## 5. 顺带发现（与字幕无关但会咬人）
+
+**`ffprobe` / Jellyfin / dvpack 全都不认 MKV 容器里的 Dolby Vision**：
+`dvpack check orig.mkv` 对这个真 DV 片报 `DOVI: None → 不是杜比视界片源`，
+Jellyfin 侧 `VideoDoViTitle` 也是空（全库 68 条目里 **0 个**有该字段）。
+它只在 `-select_streams v:0` 的**文件名与色彩三元组**上能看出来。
+→ 别用「Jellyfin/ffprobe 说不是 DV」当判据；片库 68 条目里 37 个是 MKV。
+（顺带纠正我自己的一次误判：我曾按 `EBML 0x41ED` 断言 DV 存在，其实那是 Matroska 标准元素
+**CodecDecodeAll**，不是 DOVI 配置。判定要走 `dvpack dvmeta` 或文件名，别靠这个字节。）
+
+## 6. 清理
+
+`/tmp/qwenwork/ABC/`（orig.mkv + orig-dv.mp4 各 4.4GB）与误选的 `orig-physical-s03e02.mkv`
+（4.0GB，实为 **HDR10+ 不是 DV**）是本会话为实验下载的，用完可删。
+误选原因记一下：`Physical.S03` 文件名是 `…ATVP.WEB-DL.**HDR10+**…`，带字幕但**非 DV**，
+选样本时要看文件名里的 `DV`/`DoVi` 而不是只看有没有字幕轨。
+
+---
+
+# HANDOFF v51 (2026-12-06 12:20) — 字幕三形态真机实测：**推翻了 v50 的「都不可选」**
+
+## 一句话结论
+**v50 的「三条形态字幕全不可选」是探针假阴性。** 真机（Android 电视 `192.168.1.16`，
+TCL Q10G）实测三形态**字幕全部可选**：原始 MKV 列出 7 条、重封装 MP4（内嵌 mov_text）
+列出 2 条、MP4 + 同名外挂 SRT 列出 2 条。根因是验收脚本的 intent **没指向播放
+Activity** → 系统弹「使用 Nova Video Player 打开 / 媒体中心 / Omega」选择器 →
+播放器根本没被拉起 → 菜单里当然读不到字幕。已修脚本并重测通过。
+
+## 根因：脚本三处错（都已修）
+| 位置 | 原来 | 为什么坏 | 现在 |
+|---|---|---|---|
+| `scripts/verify-subtitle-tv.sh` 起播 | `am start -a VIEW`（不指定组件） | 弹选择器，播放器没起来 | `am start -n $PKG/com.tcl.common.mediaplayer.video.UI.VideoPlayerActivity` |
+| 菜单导航 | `MENU(82) / DPAD_DOWN(20) / DPAD_UP(21)` | DPAD_DOWN 不移焦点（反而弹「视频列表」）；MENU 在播放页会退回桌面 | **TAB(61)** 移到「字幕」项 → **ENTER(66)** 展开轨列表 |
+| 判据 | 「菜单里没有字幕项 → 不可选」 | 没区分「播放器没起来」与「真的没字幕」 | 先查 `dumpsys media_session` 有无播放会话 + 菜单里有没有「字幕」项；任一不满足 → 判 **探针无效**（退出码 2），不下字幕结论 |
+| C 形态样本 | `probe_subs "$SRT"`（直接播 .srt） | 外挂字幕靠「与视频同名」关联，不是单独播 srt | 改传 `"$MP4"`（同目录同名 .srt 自动加载） |
+
+另外补了一条操作细节：**短样片会在操作途中自动播完、菜单随之消失** → 探针先
+`keyevent 127`（暂停）再开菜单，菜单才留得住。
+
+## 实测数据（2026-12-06 12:05，脚本 exit 0）
+样本：海康 NAS `192.168.1.103:8200/MediaItems/3442.mkv` 裁 30 秒（4K HEVC Main10，
+**非 DV**，eac3 + 9 条 subrip；其中 3 条在 30 秒内有 cue）。放到电视
+`/storage/emulated/0/userdata/multiscreen/`：
+
+| 形态 | 样本 | 字幕列表实测 | 可选项数 |
+|---|---|---|---|
+| A 原始 MKV | `nas3442-30s.mkv` | 无 / 字幕1…字幕7 | **7** |
+| B MP4 内嵌 mov_text | `nas3442-30s.mp4` | 无 / 字幕1 / 字幕2 | **2** |
+| C MP4 + 外挂 SRT | `nas3442-30s.mp4` + 同名 `.srt` | 无 / 字幕1 / 字幕2 | **2** |
+
+→ **结论 1：原始 MKV 能选字幕 → 带字幕的片子不必重封装，直接交付原 MKV。**
+这与用户 12-06 拍板的方向一致，但现在有真机实测支撑（不再是「待验」）。
+重封装版也能选（轨数少），可作备选。
+
+## 顺带修掉的 dvpack 真 bug（非 DV 源被套 DV 判据，与 v34 同源）
+本轮用海康**非 DV** 片单文件调 `remux_native`，连撞两下：
+1. `native_command` 无条件加 `-tag:v dvh1 -strict unofficial` → 非 DV 源产出
+   「fourcc=dvh1 却没有 dvcC」的坏片，`inspect` 判 verify-fail。
+   → 改为**只有 DV 源**才加 DV fourcc 与 DV 色彩口径。
+2. `remux_native` 的 verify 三道闸（DV 判据 / RPU / moov）全按 DV 链写，
+   非 DV 源必然被删产物（哪怕产物是好的）。
+   → 按源分流：非 DV 走通用自检（能解析 + 有视频轨 + moov 前置）。
+   （批量路径不受影响：`classify` 对非 DV 判 skip，本来就出不了片。）
+
+改动：`dvpack/native.py`（`native_command` + `remux_native`）、`tests/test_native.py`
+（断言按新事实更新）。`uv run pytest tests/ -q` → **994 passed / 0 failed / 22 skipped**。
+
+## 仍未闭合的一环（需要人眼）
+**「字幕能选」≠「字幕会显示」**：这台电视的视频层是硬解 overlay，`screencap` 与
+`screenrecord` 都只拿到黑帧（实测 9.9KB / 8.5 秒全黑），自动化截不到字幕像素。
+要确认渲染，得**人工看一眼屏幕**：电视上 `nas3442-30s.mp4` 已就位，
+选项 → 字幕 → 选「字幕1」（cue 在 3.7–10.7s 与 11.8–15.0s，是捷克语，
+因为源轨里前 3 条 Forced/eng 在这 30 秒内没 cue）。
+
+## 顺带修正 v50 的两处事实
+- v50 说「这台电视的原生播放器不选 MP4 内嵌字幕轨」→ **错**，是假阴性。
+- v50 说「换 tx3g 不存在」→ 仍然成立（ffmpeg 无 tx3g **编码器**），但那是
+  「没必要换」而不是「内嵌不行」：mov_text/tx3g 本身这台电视能解。
+
+## 本机现场
+- 电视：`192.168.1.16:5555`（adb 在线），媒体中心 `com.tcl.ui_mediaCenter`，
+  播放 Activity `com.tcl.common.mediaplayer.video.UI.VideoPlayerActivity`。
+- 样本文件仍在电视 multiscreen 目录（3 个，共约 81MB），可以直接看。
+- Jellyfin `192.168.1.68:8096` 在线，但旧口令 401（凭据已轮换）；
+  NUC9 的 SMB/SSH 也要密码 → 本轮样本改用**海康 NAS**（匿名可下）。
+- Mac en0 = `192.168.1.104`；dvpack serve `:8899` 在役。
+
 # HANDOFF v50 (2026-12-06) — 字幕交付形态：实测砍掉两条死路 + `sub_note` 进审计口径
+
+> ⚠️ **本条已被 v51 更正（2026-12-06 12:20）**：下面「内嵌字幕不可选」「三形态全不可选」
+> 是**探针假阴性**（intent 弹了选择器、播放器没起来）。v51 真机实测三形态字幕
+> **全部可选**（原始 MKV 7 条 / MP4 内嵌 2 条 / 外挂 SRT 2 条）。
+> 仍然成立的部分：ffmpeg 无 tx3g 编码器、matroska muxer 拒 mov_text、
+> 图像字幕 MP4 装不下会整条丢。**别再引用本条关于字幕可选性的结论**，看 v51。
 
 ## 一句话结论
 

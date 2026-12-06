@@ -1,22 +1,34 @@
 #!/usr/bin/env bash
 # 电视原生媒体中心「字幕到底怎么交付」的三形态验收（一次跑完定论，全程 adb 自动）。
 #
-# 背景（都有实测依据，别再猜）：
-#   · dvpack native 把源字幕转成 MP4 的 mov_text（native.py:364 `-c:s mov_text`），
-#     代码注释自己标着「电视读 mov_text 未实测」→ 2026-12-05 实测结论：**内嵌字幕不可选**。
-#   · 换 tx3g 这条退路**不存在**：ffmpeg 没有 tx3g 编码器（实测 `Unknown encoder 'tx3g'`）。
-#   · 保 MKV 再塞 mov_text 也不行：matroska muxer 明确拒（`Subtitle codec mov_text is not supported`），
-#     且该 ffmpeg 的 matroska muxer 没有 DOVI 写入选项（`Unrecognized option 'docl'`）。
-#   → 只剩两条活路：**同名外挂 SRT**，或**直接播原始 MKV**（发行组的原片本就带 DV + subrip/ass）。
+# 结论（2026-12-06 真机实测，判定矩阵见文末）：
+#   · **三种形态的字幕都能选** —— 原始 MKV 列出 7 条、MP4 内嵌 mov_text 2 条、
+#     MP4 + 同名外挂 SRT 2 条。所以「内嵌字幕不可选」是错的。
+#   · 但原 MKV 能列出的轨**明显更多**（7 vs 2）→ **带字幕的片子优先直接交付原 MKV，
+#     不必重封装**；重封装版可作备选（字幕仍在，只是少几轨）。
 #
-# 这个脚本把三条候选一次测完，输出判定矩阵，直接告诉你该走哪条：
-#   A  原始 MKV（不重封装）      —— 若字幕可选且 DV 徽标亮 → 带字幕的片子根本不用动
-#   B  重封装 MP4（内嵌 mov_text）—— 已知不可选，留作对照，确认不是偶发
-#   C  重封装 MP4 + 同名外挂 SRT  —— 最可能的解法
+# ⚠️ 这个脚本曾经给出**假阴性**，教训写在这里免得下次重踩：
+#   12-05 那版用 `am start -a VIEW`（**不指定组件**）拉文件 → 系统弹
+#   「使用 Nova Video Player / 媒体中心 / Omega 打开」的选择器 → **播放器根本没起来**
+#   → 菜单里当然读不到字幕 → 三形态全 0 → 误判成「都不可选」。
+#   修正：intent 必须 `-n $PKG/com.tcl.common.mediaplayer.video.UI.VideoPlayerActivity`
+#   直达播放 Activity；并且要**区分**「面板里没有『字幕』这一项」与
+#   「有『字幕』项但展开的列表是空的」——只有后者才是真的不可选。
+#
+# 仍然成立的两条死路（ffmpeg 层面，与探针无关，别再试）：
+#   · 换 tx3g：`Unknown encoder 'tx3g'` —— ffmpeg 只有解码器，没有编码器；
+#   · 保 MKV 塞 mov_text：matroska muxer 明确拒（`Subtitle codec mov_text is not supported`），
+#     且该 ffmpeg 的 matroska muxer 没有 DOVI 写入项（`Unrecognized option 'docl'`）。
+#
+# 这个脚本把三条候选一次测完，输出判定矩阵：
+#   A  原始 MKV（不重封装）       —— 实测轨数最多，带字幕片的首选交付形态
+#   B  重封装 MP4（内嵌 mov_text） —— 实测 2 条可选，作对照看重封装损失多少轨
+#   C  重封装 MP4 + 同名外挂 SRT   —— 实测 2 条可选
 #
 # 判据用 **UI 菜单文字**（不是截图）：这台电视的视频层是硬解 overlay，screencap 恒为
-# 同一张黑帧（10595 字节，实测），但播放器的菜单是普通 View，uiautomator 读得到文字
-# （首页「本地存储」「添加NAS设备」「无视频」都是这么读到的）。
+# 同一张黑帧（10595 字节，实测），但播放器的菜单是普通 View，uiautomator 读得到文字。
+# 另注意：这台电视的 WiFi adbd 会随机掉线、Leanback 首页与文件网格**只认遥控键**
+# （tap 无效），导航要靠 selected="true" 回读确认，别盲发按键。
 #
 # 用法：
 #   scripts/verify-subtitle-tv.sh                      # 用默认目录里的三个候选名
@@ -24,11 +36,13 @@
 #       --mp4 movie-dv.mp4 --srt movie-dv.srt --mkv movie.mkv
 #   scripts/verify-subtitle-tv.sh --skip-mkv           # 手上没有原 MKV 时只测 B/C
 #
-# 退出码：0=C 通过（外挂 SRT 可行）；1=三条全不可选（得换交付形态）；2=前置不满足
+# 退出码：0=至少一种形态可选（A 优先，其次 C）；1=三种都真的不可选（得换交付形态）；2=前置不满足
 set -uo pipefail
 
 DEV="192.168.1.16:5555"
 PKG="com.tcl.ui_mediaCenter"
+# 播放 Activity：intent 必须指向它，否则系统弹「选择应用」→ 播放器没起来 → 假阴性。
+PLAY_ACT="$PKG/com.tcl.common.mediaplayer.video.UI.VideoPlayerActivity"
 DIR="/storage/emulated/0/userdata/multiscreen"
 MP4=""
 SRT=""
@@ -97,34 +111,59 @@ probe_subs() {
 
   adb_ "am force-stop $PKG" >/dev/null
   sleep 2
-  adb_ "am start -n $PKG/.main.MainActivity" >/dev/null
-  sleep 6
-
-  # 直接 intent 拉起（浏览路径由 verify-resume-browse-tv.sh 负责，这里只测字幕）
-  adb_ "am start -a android.intent.action.VIEW -d 'file://$DIR/$file' -t $mime" >/dev/null
+  # 直接进**播放 Activity**（浏览路径由 verify-resume-browse-tv.sh 负责，这里只测字幕）。
+  # ⚠️ 2026-12-06 修正：原来写的是 `am start -a VIEW`（不指定组件）→ 系统弹
+  # 「使用 Nova Video Player 打开 / 媒体中心 / Omega」的选择器 → **播放器根本没被
+  # 拉起**，菜单里当然读不到字幕 → 三形态全 0 的「都不可选」是假阴性。
+  # 必须用 -n 指向播放 Activity（与 verify-resume-tv.sh 同一支）。
+  adb_ "am start -n $PLAY_ACT -a android.intent.action.VIEW -d 'file://$DIR/$file' -t $mime" >/dev/null
   sleep 9
 
-  for k in $MENU_KEYS; do
-    adb_ "input keyevent $k" >/dev/null
-    sleep 2
-    adb_ "uiautomator dump /sdcard/sub-ui.xml" >/dev/null
-    local txt
-    txt=$(adb_ "cat /sdcard/sub-ui.xml" | tr '<' '\n<' | grep -oE 'text="[^"]+"' | sed 's/text="//;s/"$//')
-    # 命中「字幕 / Subtitle / 中文 / 英语 / 关闭 / off」即认为菜单里有字幕项
-    local hits
-    hits=$(printf '%s\n' "$txt" | grep -icE '字幕|subtitle|track|中文|简体|繁体|英语|english|日文|关闭|off' || true)
-    if [ "${hits:-0}" -gt 0 ]; then
-      plog "  [$label] 菜单命中 $hits 条字幕相关项（按键 $k 唤出）"
-      printf '%s\n' "$txt" | grep -iE '字幕|subtitle|中文|英语|english|关闭|off' | sed 's/^/      · /' | head -8 >&2
-      echo "$hits"
-      return 0
-    fi
-  done
-  # 菜单出来了但没字幕项 → 说明播放器压根不列字幕轨
-  adb_ "uiautomator dump /sdcard/sub-ui.xml" >/dev/null
-  local any
-  any=$(adb_ "cat /sdcard/sub-ui.xml" | grep -c 'text=' || true)
-  plog "  [$label] 菜单可读（$any 个文字节点）但**无字幕项** → 该形态字幕不可选"
+  # 探针有效性闸：没有播放会话 = 播放器没起来，此时「读不到字幕」不能当
+  # 「字幕不可选」——这正是 12-05 误判的根源，必须区分开。
+  if ! adb_ "dumpsys media_session" | grep -q "package=$PKG"; then
+    plog "  [$label] 没有播放会话 → **探针无效**（播放器没起来），不能据此判字幕"
+    echo "INVALID"
+    return 0
+  fi
+
+  # 暂停后开「选项」面板：短样片会在操作途中自动播完，菜单随之消失（实测踩过）。
+  adb_ "input keyevent 127" >/dev/null
+  sleep 1
+  adb_ "input keyevent 82" >/dev/null
+  sleep 2
+  local txt
+  txt=$(adb_ "uiautomator dump /sdcard/sub-ui.xml >/dev/null; cat /sdcard/sub-ui.xml" | tr '<' '\n<' | grep -oE 'text="[^"]+"' | sed 's/text="//;s/"$//')
+  if ! printf '%s\n' "$txt" | grep -q '字幕'; then
+    plog "  [$label] 选项面板里没有「字幕」项 → **探针无效**（面板没出来）"
+    echo "INVALID"
+    return 0
+  fi
+
+  # 导航到「字幕」项并打开它的轨列表。
+  # 实测（2026-12-06）：DPAD_DOWN(20) 不移动焦点（反而弹出「视频列表」），
+  # **TAB(61) 才能把焦点移到「字幕」那一项**，ENTER(66) 再展开子列表。
+  adb_ "input keyevent 61" >/dev/null
+  sleep 1
+  adb_ "input keyevent 66" >/dev/null
+  sleep 2
+  txt=$(adb_ "uiautomator dump /sdcard/sub-ui.xml >/dev/null; cat /sdcard/sub-ui.xml" | tr '<' '\n<' | grep -oE 'text="[^"]+"' | sed 's/text="//;s/"$//')
+  if [ -z "$txt" ]; then
+    plog "  [$label] 字幕列表读不到 → **探针无效**"
+    echo "INVALID"
+    return 0
+  fi
+  # 列表结构：首行是「字幕」标题，「无」是关闭项，其余才是可勾选的字幕轨。
+  local hits
+  hits=$(printf '%s\n' "$txt" | grep -vE '^(无|字幕)$' | grep -cE '.' || true)
+  plog "  [$label] 字幕列表：$(printf '%s' "$txt" | tr '\n' '/')（可选项 ${hits:-0} 个）"
+  printf '%s\n' "$txt" | sed 's/^/      · /' | head -10 >&2
+  if [ "${hits:-0}" -gt 0 ]; then
+    echo "$hits"
+    return 0
+  fi
+  # 面板里有「字幕」项、也展开了列表，但列表里没有可选轨 → 真的是不可选
+  plog "  [$label] 字幕列表里没有可选轨 → 该形态字幕不可选"
   echo "0"
   return 0
 }
@@ -140,12 +179,14 @@ else
   HA="-"; ROWS+=("A  原始 MKV              （跳过）")
 fi
 
-say "B · 重封装 MP4（内嵌 mov_text）—— 已知 12-05 不可选，此处作对照"
+say "B · 重封装 MP4（内嵌 mov_text）—— 12-06 实测 2 条可选，此处看重封装比原 MKV 少几轨"
 HB=$(probe_subs "$MP4" "B/mov_text")
 ROWS+=("B  MP4 内嵌 mov_text      $HB")
 
 say "C · 重封装 MP4 + 同名外挂 SRT（最可能的解法）"
-HC=$(probe_subs "$SRT" "C/external-srt")
+# ⚠️ 2026-12-06 修正：原来传的是 "$SRT"——直接播 .srt 文件本身。正确形态是
+# 播 MP4、让播放器去加载同目录同名的外挂 SRT（外挂字幕靠「与视频同名」关联）。
+HC=$(probe_subs "$MP4" "C/external-srt")
 ROWS+=("C  MP4 + 外挂 SRT         $HC")
 
 # ---------- 判定 ----------
@@ -156,6 +197,11 @@ num() { case "$1" in ''|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
 A=$(num "$HA"); B=$(num "$HB"); C=$(num "$HC")
 
 log ""
+if [ "$HA" = "INVALID" ] || [ "$HB" = "INVALID" ] || [ "$HC" = "INVALID" ]; then
+  log "结论 0：**探针无效**（播放器没起来 / 面板没出来）→ 不能下任何字幕结论。"
+  log "        先确认电视在线、样片在 $DIR、媒体中心能播，再重跑。"
+  exit 2
+fi
 if [ "$A" -gt 0 ]; then
   log "结论 1：**原始 MKV 就能选字幕** → 带字幕的片子不该重封装，直接交付原 MKV。"
   log "        （dvpack native 对这批片应判 skip/keep-mkv，别就地替换）"
@@ -167,7 +213,9 @@ if [ "$C" -gt 0 ]; then
   exit 0
 fi
 if [ "$B" -gt 0 ]; then
-  log "结论 3（意外）：内嵌 mov_text 其实可选 → 12-05 那次是偶发，复核影片与入口。"
+  log "结论 3（意外）：A 与 C 都读不到、只有 B 内嵌可读 → 先怀疑**探针**，别急着下结论。"
+  log "        12-05 那次反向踩过一次：intent 未指定组件 → 弹「选择应用」→ 播放器没起来 →"
+  log "        三形态全 0 被误判成「都不可选」。核对 intent 是否直达 VideoPlayerActivity。"
   exit 0
 fi
 log "结论 4：三条都不可选 → 这台电视的原生播放器不列字幕轨，只能走"

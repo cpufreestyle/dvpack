@@ -598,17 +598,17 @@ def test_resume_report_flags_not_ready(monkeypatch, tmp_path, capsys):
     assert "不可续播" in capsys.readouterr().out
 
 
-# ── 字幕交付风险提示（2026-12-05 真机实测：这台电视不选 MP4 内嵌字幕轨）──────────
+# ── 字幕交付形态提示（2026-12-06 真机实测：内嵌 mov_text **可选**，原 MKV 轨数最多）──
 
 def test_no_subtitle_means_no_caveat():
     assert native.classify(source(), "dvcC", "dvh1").sub_note == ""
 
 
-def test_text_subtitle_caveat_states_embedded_unusable():
-    """文本字幕要提示「内嵌不可选」，但**不能**因此改判 action——只提示。"""
+def test_text_subtitle_caveat_points_at_original_mkv():
+    """文本字幕要提示「原 MKV 轨数最多、优先交付原片」，但**不能**因此改判 action。"""
     v = native.classify(_source_with_subs(["subrip"]), "", "")
-    assert "不选内嵌字幕轨" in v.sub_note
-    assert "别就地替换" in v.sub_note
+    assert "可选" in v.sub_note
+    assert "优先交付原 MKV" in v.sub_note
     assert v.action in (native.ACTION_FIX, native.ACTION_SKIP), "字幕风险不该改变 action"
 
 

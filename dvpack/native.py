@@ -80,9 +80,9 @@ class NativeVerdict:
     reasons: 需要动的项（fix）或不动的理由（skip），逐条可读。
     duration: 片长（秒），0 = 探测不到。
     moov_front: moov 是否排在 mdat 之前；None = 判不出来或与本判据无关。
-    sub_note: 字幕交付风险说明；空 = 源无字幕轨。非空表示**重封装后字幕在这台电视上
-              不可用**（2026-12-05 真机实测：原生播放器不选 MP4 内嵌字幕轨），
-              交付形态定稿前这类片子别就地替换。不改变 action，只作提示。
+    sub_note: 字幕交付形态说明；空 = 源无字幕轨。非空表示**重封装会动到字幕**，
+              给出该片的字幕形态建议（2026-12-06 真机实测：内嵌 mov_text 与同名
+              外挂 SRT 都能选，但原 MKV 能列出的轨最多）。不改变 action，只作提示。
     """
 
     action: str
@@ -108,10 +108,13 @@ def _is_mp4ish(source: SourceInfo) -> bool:
 def _subtitle_caveat(source: SourceInfo) -> str:
     """源带字幕时给出交付风险提示（只提示，不改 action）。
 
-    依据是 2026-12-05 真机实测 + 当天对 ffmpeg 的实测排除，全部见 native_command 的文档：
-      · 这台电视的原生播放器**不选 MP4 内嵌字幕轨**（DV 徽标亮、播放正常，菜单无字幕项）；
-      · 换 tx3g 不存在（ffmpeg 无 tx3g 编码器）；
-      · 保 MKV 塞 mov_text 不行（matroska muxer 拒），且自带 ffmpeg 的 matroska 无 DOVI 写入项。
+    依据是 2026-12-06 真机实测（见 scripts/verify-subtitle-tv.sh 的完整判定矩阵）：
+      · 这台电视的原生播放器**能选** MP4 内嵌 mov_text 字幕轨（实测列出 2 条可选）——
+        ⚠️ 2026-12-05 那次「内嵌字幕不可选」是**探针假阴性**：intent 没指向播放
+        Activity，系统弹了「选择应用」→ 播放器根本没起来 → 菜单里当然没有字幕项。
+        修正后（intent 带 -n + TAB 导航 + ENTER 展开字幕列表）三形态全部可选。
+      · 仍存在的真限制：换 tx3g 不存在（ffmpeg 无 tx3g 编码器，只做 mov_text）；
+        保 MKV 塞 mov_text 不行（matroska muxer 拒）。
     图像字幕更直接：MP4 装不下，重封装会**整条丢掉**。
     """
     subs = getattr(source, "subtitle_streams", ()) or ()
@@ -123,7 +126,8 @@ def _subtitle_caveat(source: SourceInfo) -> str:
     if text_n:
         parts.append(
             f"源有 {text_n} 条文本字幕轨：重封装后转成 MP4 内嵌 mov_text，"
-            "而本机原生播放器**不选内嵌字幕轨**（2026-12-05 真机实测）"
+            "本机原生播放器**可选**（2026-12-06 真机实测）；但原 MKV 能列出更多轨"
+            "（实测 7 vs 2）"
         )
     if img_n:
         names = "/".join(
@@ -132,7 +136,7 @@ def _subtitle_caveat(source: SourceInfo) -> str:
         parts.append(
             f"源有 {img_n} 条图像字幕轨（{names}）：MP4 装不下，重封装会整条丢掉"
         )
-    return "；".join(parts) + "。交付形态定稿前这类片子别就地替换（验原 MKV 或同名外挂 SRT，见 scripts/verify-subtitle-tv.sh）"
+    return "；".join(parts) + "。带字幕片优先交付原 MKV（实测轨数最多），重封装版可作备选（见 scripts/verify-subtitle-tv.sh）"
 
 
 def classify(
@@ -369,18 +373,19 @@ def native_command(src: Path, dst: Path, source: SourceInfo) -> list[str]:
         丢掉就是丢内容；电视默认仍播第 1 条主音轨；
       · 字幕：源字幕**全是文本**时一起搬，MP4 里转 `mov_text`（`-c:s mov_text`）。
         图像字幕（pgssub/dvdsub）MP4 装不下，不搬。
-        ⚠️ **2026-12-05 真机已实测：这台电视的原生播放器不选 MP4 里的内嵌字幕轨**。
-        从 `movie2/_dv/` 播带字幕的重封装样片，DV 徽标亮起、播放正常，但菜单里没有字幕项
-        （判据是 UI 菜单文字，不是截图——视频层是硬解 overlay，截不到）。
-        已排除的两条退路（都实测过，别再试）：
+        ✅ **2026-12-06 真机实测：这台电视能选 MP4 里的内嵌 mov_text 字幕轨**
+        （菜单里列出「字幕1 / 字幕2」；原 MKV 能列 7 条，重封装 MP4 只列 2 条）。
+        ⚠️ 2026-12-05 那次「内嵌字幕不可选」是**探针假阴性**：intent 没指向播放
+        Activity → 系统弹「选择应用」→ 播放器没起来 → 菜单里没有字幕项。判据要用
+        UI 菜单文字（视频层是硬解 overlay，截不到），但**必须先确认播放器真的在播**。
+        仍存在的真限制（实测过，别再试）：
           - 换 `tx3g`：ffmpeg **没有 tx3g 编码器**（`Unknown encoder 'tx3g'`），只有解码器；
           - 保留 MKV 容器塞 mov_text：matroska muxer 明确拒（`Subtitle codec mov_text
             is not supported`），且本仓库自带的 ffmpeg 的 matroska muxer 没有 DOVI 写入项
             （`Unrecognized option 'docl'`）。
-        所以带字幕的片要么**直接交付原始 MKV**（原片本就带 DV + subrip/ass，待真机验字幕可选性），
-        要么**同名外挂 SRT** 成对落盘。验收脚本：`scripts/verify-subtitle-tv.sh`。
-        本函数仍会把字幕搬进 MP4（保留信息、不损坏内容），但**产物在内嵌字幕这项上
-        对这台电视无效**——带字幕片在交付形态定稿前不要就地替换。
+        交付形态排序（实测轨数）：**原始 MKV（7 条）> MP4+外挂 SRT（2 条）=
+        MP4 内嵌 mov_text（2 条）**。带字幕片优先交付原 MKV；重封装版可作备选。
+        验收脚本：`scripts/verify-subtitle-tv.sh`。
 
     `-movflags +faststart` 是 moov 前置：索引排在码流之前，播放器起播即可定位任意时间点
     （走网络渐进拉取时尤其明显，索引在尾就得先把整片拉下来）。
@@ -407,11 +412,17 @@ def native_command(src: Path, dst: Path, source: SourceInfo) -> list[str]:
     ]
     if text_subs:
         argv += ["-c:s", "mov_text"]
-    argv += [
-        *remux.DV_VIDEO_FLAGS,
-        *remux.colorimetry_flags(),
-        *FASTSTART_FLAGS,
-    ]
+    # 只有 DV 源才打 DV fourcc / 签 DV 色彩口径。
+    # ⚠️ 2026-12-06 实测踩到：对**非 DV** 片（海康 4K HEVC Main10）单独调
+    # remux_native，产物会带 fourcc=dvh1 却没有 dvcC → inspect 直接
+    # verify-fail「dvcC 丢失，但 fourcc 是 DV 写法」。批量路径不受影响
+    #（classify 对非 DV 判 skip，根本不会出片），但单文件调用会踩。
+    if source.video.dovi is not None:
+        argv += [
+            *remux.DV_VIDEO_FLAGS,
+            *remux.colorimetry_flags(),
+        ]
+    argv += [*FASTSTART_FLAGS]
     if bsf:
         argv += ["-bsf:v", ",".join(bsf)]
     argv.append(str(dst))
@@ -504,6 +515,29 @@ def remux_native(
         tail = (proc.stderr or "").strip().splitlines()[-1:] or ["无 stderr"]
         return NativeResult(src, dst, "failed", detail=tail[0][:300])
     tmp_dst.replace(dst)
+
+    # 非 DV 源走通用自检：DV 判据（dvcC / RPU / DV 色彩口径）整套都不适用，
+    # 套上去只会把好产物当坏产物删掉——与 v34 在 jfpack 侧修的
+    # 「非 DV 源被套了 DV 判据」是同一个毛病，这里按源分流。
+    if src_source.video.dovi is None:
+        try:
+            plain = probe(dst)
+        except (NotProbeable, OSError) as exc:
+            dst.unlink(missing_ok=True)
+            return NativeResult(src, dst, "verify-fail", None, f"产物解析失败：{exc}")
+        if not plain.video.codec:
+            dst.unlink(missing_ok=True)
+            return NativeResult(src, dst, "verify-fail", None, "产物没有视频轨")
+        if moov_is_front(dst) is not True:
+            dst.unlink(missing_ok=True)
+            return NativeResult(
+                src, dst, "verify-fail", None,
+                "产物 moov 不在 mdat 之前（索引在文件尾），播放器无法 seek、断点续播不成立",
+            )
+        return NativeResult(
+            src, dst, "fixed", None,
+            f"{plain.format_name} {plain.video.codec} faststart=是（非 DV 源，走通用自检）",
+        )
 
     verdict = inspect(dst)
     detail = f"{verdict.container} {verdict.colour} {verdict.signalling}"
@@ -643,14 +677,17 @@ def summarize(rows: list[AuditRow]) -> str:
         f"共 {len(rows)} 个文件（{total_mb:.0f}MB）：" + " ".join(parts)
         + f"；待重封装占用 {fix_mb:.0f}MB，产物另需同等空间"
     )
-    # 带字幕的单列一行：这批**不能就地替换**，交付形态要等真机验完 MKV / 外挂 SRT 再定。
+    # 带字幕的单列一行：2026-12-06 真机实测——三种形态**都能选字幕**，但重封装会让
+    # 可选轨变少（原 MKV 7 条 → MP4 内嵌 2 条）。所以带字幕的片子优先直接交付原 MKV，
+    # 这批不该被就地替换。
     sub_rows = [r for r in rows if r.sub_note]
     if sub_rows:
         fix_sub = [r for r in sub_rows if r.action == ACTION_FIX]
         sub_mb = sum(r.size for r in sub_rows) / 1024 / 1024
         out += (
             f"\n其中 {len(sub_rows)} 部带字幕（{sub_mb:.0f}MB）——"
-            f"重封装后字幕在这台电视上不可用（见 sub_note 列）"
+            "重封装会让可选字幕轨变少（原 MKV 实测 7 条 → MP4 内嵌 2 条），"
+            "这类片子优先直接交付原 MKV（见 sub_note 列）"
         )
         if fix_sub:
             out += f"，其中 {len(fix_sub)} 部本会被判 fix：**先别就地替换**"
